@@ -10,14 +10,15 @@ param(
 $ErrorActionPreference = 'Stop'
 $null = New-Item -ItemType Directory -Path $LogDirectory -Force
 $logPath = (Resolve-Path -LiteralPath $LogDirectory).Path
-$installRoot = Join-Path $env:LOCALAPPDATA 'Programs\HonorHardwareControl'
+$installRoot = Join-Path $env:ProgramFiles 'HonorHardwareControl'
 $background = Join-Path $installRoot 'HonorBackground.exe'
 $front = Join-Path $installRoot 'HonorWin32.exe'
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$taskName = "HonorHardwareControl-$sid"
+$taskName = "HonorHardwareControl.Tray-$sid"
+$settingsTaskName = "HonorHardwareControl.Settings-$sid"
 $prefs = 'HKCU:\Software\HonorHardwareControl'
 
-$shortcutFolder = Join-Path ([Environment]::GetFolderPath('Programs')) 'HONOR Hardware Control'
+$shortcutFolder = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'HONOR Hardware Control'
 
 function Assert([bool]$Condition, [string]$Message) {
     if (!$Condition) { throw $Message }
@@ -38,8 +39,30 @@ using System.Runtime.InteropServices;
 using System.Text;
 public static class HonorInstallerProduct {
     [DllImport("msi.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
-    public static extern uint MsiGetProductInfoExW(string product, string sid, uint context,
+    private static extern uint MsiGetProductInfoExW(string product, string sid, uint context,
         string property, StringBuilder result, ref uint length);
+
+    public static uint Version(string product, StringBuilder result, ref uint length) {
+        return MsiGetProductInfoExW(product, null, 4, "VersionString", result, ref length);
+    }
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool GetTokenInformation(IntPtr token, int type, out int elevated, int length, out int size);
+    [DllImport("kernel32.dll")]
+    private static extern bool CloseHandle(IntPtr handle);
+
+    public static bool Elevated(IntPtr process) {
+        IntPtr token;
+        int elevated, size;
+        if (!OpenProcessToken(process, 8, out token)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        try {
+            if (!GetTokenInformation(token, 20, out elevated, 4, out size))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            return elevated != 0;
+        } finally { CloseHandle(token); }
+    }
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr LoadLibraryEx(string path, IntPtr reserved, uint flags);
@@ -72,9 +95,9 @@ public static class HonorInstallerProduct {
 function InstalledVersion([string]$Product) {
     $result = New-Object Text.StringBuilder 128
     [uint32]$characters = $result.Capacity
-    $status = [HonorInstallerProduct]::MsiGetProductInfoExW($Product, $sid, 2, 'VersionString', $result, [ref]$characters)
+    $status = [HonorInstallerProduct]::Version($Product, $result, [ref]$characters)
     if ($status -eq 1605) { return '' }
-    Assert ($status -eq 0) "Per-user Windows Installer query failed for $Product with error $status"
+    Assert ($status -eq 0) "Machine Windows Installer query failed for $Product with error $status"
     $result.ToString()
 }
 
@@ -106,20 +129,44 @@ function Background-Code([string]$Arguments) {
 }
 
 function Test-SettingsLaunch {
-    $token = [Guid]::NewGuid().ToString('N')
-    $ready = [Threading.EventWaitHandle]::new($false,[Threading.EventResetMode]::ManualReset,"Local\HonorUi-$token-ready")
+    $task = Get-OwnSettingsTask
+    Assert ($task.Principal.RunLevel -eq 'Highest' -and $task.Principal.LogonType -eq 'Interactive') 'Wrong settings task credentials'
+    Assert (!$task.Triggers -and $task.Actions.Count -eq 1) 'The elevated settings task should only run on demand'
+    Assert ($task.Actions.Execute -eq $front -and $task.Actions.Arguments -eq '--installed-settings') 'Unexpected elevated action'
+    $scheduler = New-Object -ComObject 'Schedule.Service'
+    $scheduler.Connect()
+    $sddl = $scheduler.GetFolder('\').GetTask($settingsTaskName).GetSecurityDescriptor(7)
+    $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($sddl)
+    Assert ($descriptor.Owner.Value -eq 'S-1-5-18') 'The elevated task is not owned by SYSTEM'
+    $grant = @($descriptor.DiscretionaryAcl | Where-Object { $_.SecurityIdentifier.Value -eq $sid })
+    Assert ($grant.Count -eq 1 -and ($grant[0].AccessMask -band 0x500D0156) -eq 0) 'The elevated task grants the user write access'
+
     $process = $null
     try {
-        $process = Start-Process -FilePath $front -ArgumentList "--bench $token" -WindowStyle Hidden -PassThru
-        Assert ($ready.WaitOne(10000)) 'Installed settings window did not initialize'
-        Assert (!$process.HasExited) 'Installed settings process exited unexpectedly'
-        Write-Host 'Installed settings window launch passed'
+        Assert ((Background-Code '--open --quiet') -eq 0) 'Could not request the installed settings window'
+        $deadline = (Get-Date).AddSeconds(15)
+        do {
+            $process = Get-Process -Name HonorWin32 -ErrorAction SilentlyContinue |
+                Where-Object { $_.MainWindowHandle -ne 0 }
+            if ($process) { break }
+            Start-Sleep -Milliseconds 200
+        } while ((Get-Date) -lt $deadline)
+        Assert ($null -ne $process -and @($process).Count -eq 1) 'Installed settings window did not initialize'
+        Assert ([HonorInstallerProduct]::Elevated($process.Handle)) 'The scheduled settings window is missing its administrator token'
+
+        foreach ($repeat in 1..4) {
+            Assert ((Background-Code '--open --quiet') -eq 0) 'Repeated settings activation failed'
+        }
+        $duplicate = Start-Process -FilePath $front -WindowStyle Hidden -PassThru
+        Assert ($duplicate.WaitForExit(5000) -and $duplicate.ExitCode -eq 0) 'Concurrent direct opening did not return to the existing UI'
+        $instances = @(Get-Process -Name HonorWin32)
+        Assert ($instances.Count -eq 1 -and $instances[0].Id -eq $process.Id) 'Repeated launches created another UI instance'
+        Write-Host 'Elevated launch through the installed task and single-instance activation passed'
     } finally {
         if ($process -and !$process.HasExited -and !($process.CloseMainWindow() -and $process.WaitForExit(6000))) {
             $process.Kill()
             $null = $process.WaitForExit(4000)
         }
-        $ready.Dispose()
     }
 }
 
@@ -136,15 +183,19 @@ function Get-OwnTask {
     Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
 }
 
+function Get-OwnSettingsTask {
+    Get-ScheduledTask -TaskName $settingsTaskName -ErrorAction SilentlyContinue
+}
+
 function Assert-Installed([string]$Product, [string]$Version) {
     Assert (Test-Path -LiteralPath $front -PathType Leaf) 'Settings executable missing'
     Assert (Test-Path -LiteralPath $background -PathType Leaf) 'Background executable missing'
-    Assert ((InstalledVersion $Product) -eq $Version) "Per-user product registration does not show version $Version"
+    Assert ((InstalledVersion $Product) -eq $Version) "Machine product registration does not show version $Version"
     Assert ((Get-Item -LiteralPath $front).VersionInfo.FileVersion -eq $Version) 'Settings file version mismatch'
     Assert ((Get-Item -LiteralPath $background).VersionInfo.FileVersion -eq $Version) 'Background file version mismatch'
     Assert ((Get-ChildItem -LiteralPath $shortcutFolder -Filter '*.lnk').Count -eq 3) 'Start menu shortcuts missing'
     Assert (!(Get-ChildItem -LiteralPath $installRoot -Filter '*.dll' -Recurse)) 'Unexpected bundled DLL'
-    Assert ([HonorInstallerProduct]::Manifest($front) -match 'level\s*=\s*["'']requireAdministrator["'']') 'Settings launch should ask Windows for administrator rights'
+    Assert ([HonorInstallerProduct]::Manifest($front) -match 'level\s*=\s*["'']asInvoker["'']') 'The settings executable must use the installed task token without asking for elevation'
     Assert ([HonorInstallerProduct]::Manifest($background) -match 'level\s*=\s*["'']asInvoker["'']') 'The tray and hotkey host must use the launch token'
 }
 
@@ -155,13 +206,13 @@ $firstProduct = PackageValue $First 'ProductCode'
 $secondProduct = PackageValue $Second 'ProductCode'
 $firstVersion = PackageValue $First 'ProductVersion'
 $secondVersion = PackageValue $Second 'ProductVersion'
-Assert (!(Test-Path -LiteralPath $installRoot) -and !(Get-OwnTask) -and !(Test-Path -LiteralPath $prefs)) 'Use a clean Windows profile for this test.'
+Assert (!(Test-Path -LiteralPath $installRoot) -and !(Get-OwnTask) -and !(Get-OwnSettingsTask) -and !(Test-Path -LiteralPath $prefs)) 'Use a clean Windows profile for this test.'
 
 try {
     Invoke-Msi '/i' $BrokenUpgrade 'install-rollback' 1603
     $failureLog = Get-Content -LiteralPath (Join-Path $logPath 'install-rollback.log') -Raw
     Assert ($failureLog -match 'Intentional installation failure for rollback testing') 'Install did not reach the rollback test action'
-    Assert (!(Get-OwnTask)) 'Failed install left a logon task'
+    Assert (!(Get-OwnTask) -and !(Get-OwnSettingsTask)) 'Failed install left scheduled tasks'
     Assert (!(Get-Process -Name HonorBackground -ErrorAction SilentlyContinue)) 'Failed install left a running process'
     Assert (!(Test-Path -LiteralPath $front) -and !(Test-Path -LiteralPath $background)) 'Failed install left program files'
 
@@ -190,7 +241,7 @@ try {
     Assert-Installed $firstProduct $firstVersion
     Assert ((Get-FileHash -LiteralPath $front).Hash -eq $oldHash) 'Old program was not restored'
     Wait-Ready $true
-    Assert ((Get-OwnTask).Settings.Enabled) 'Rollback left startup disabled'
+    Assert ((Get-OwnTask).Settings.Enabled -and (Get-OwnSettingsTask).Settings.Enabled) 'Rollback left scheduled tasks disabled'
 
     Invoke-Msi '/i' $Second 'upgrade'
     Assert-Installed $secondProduct $secondVersion
@@ -209,7 +260,7 @@ try {
 
     Invoke-Msi '/x' $secondProduct 'uninstall'
     Assert (!(InstalledVersion $secondProduct)) 'Uninstall left a product registration'
-    Assert (!(Get-OwnTask)) 'Uninstall left a logon task'
+    Assert (!(Get-OwnTask) -and !(Get-OwnSettingsTask)) 'Uninstall left scheduled tasks'
     Assert (!(Get-Process -Name HonorBackground -ErrorAction SilentlyContinue)) 'Uninstall left a running process'
     Assert (!(Test-Path -LiteralPath $front) -and !(Test-Path -LiteralPath $background)) 'Uninstall left program files'
     Assert (!(Test-Path -LiteralPath $shortcutFolder)) 'Uninstall left Start menu shortcuts'

@@ -8,6 +8,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "ole32.lib")
@@ -19,6 +20,10 @@ using Microsoft::WRL::ComPtr;
 inline constexpr wchar_t ownerName[] = L"Owner";
 inline constexpr wchar_t stopName[] = L"Stop";
 inline constexpr wchar_t readyName[] = L"Ready";
+inline constexpr wchar_t migrateName[] = L"RemoveLegacyInstallation";
+inline constexpr wchar_t legacySettingsComponent[] = L"{9266C809-024F-4CDF-BE47-75B94B36A017}";
+inline constexpr wchar_t settingsArgument[] = L"--installed-settings";
+inline constexpr wchar_t settingsWindowClass[] = L"HonorHardwareControlSettings";
 
 struct Handle {
     HANDLE value{};
@@ -52,7 +57,8 @@ inline std::wstring UserSid() {
 
 class Objects {
 public:
-    Objects() : sid_(UserSid()) {
+    explicit Objects(std::wstring sid = UserSid(), bool legacy = false)
+        : sid_(std::move(sid)), prefix_(legacy ? L"Global\\HonorHardwareControl.Background." : L"Global\\HonorHardwareControl.Tray.") {
         if (sid_.empty()) return;
         const std::wstring sddl = L"D:P(A;;GA;;;SY)(A;;GA;;;" + sid_ + L")";
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -65,10 +71,11 @@ public:
     SECURITY_ATTRIBUTES* Security() { return &security_; }
 
     std::wstring Name(std::wstring_view kind) const {
-        return L"Global\\HonorHardwareControl.Background." + sid_ + L"." + std::wstring(kind);
+        return prefix_ + sid_ + L"." + std::wstring(kind);
     }
 private:
     std::wstring sid_;
+    const wchar_t* prefix_;
     SECURITY_ATTRIBUTES security_{sizeof(security_), nullptr, FALSE};
 };
 
@@ -78,15 +85,15 @@ inline std::wstring ModulePath() {
     return length && length < ARRAYSIZE(path) ? std::wstring(path, length) : std::wstring{};
 }
 
-inline bool Ready() {
-    const Objects objects;
+inline bool Ready(const std::wstring& sid = UserSid()) {
+    const Objects objects(sid);
     if (!objects.Valid()) return false;
     const Handle event(OpenEventW(SYNCHRONIZE, FALSE, objects.Name(readyName).c_str()));
     return event.value && WaitForSingleObject(event.value, 0) == WAIT_OBJECT_0;
 }
 
-inline bool StopHost() {
-    const Objects objects;
+inline bool StopHost(const std::wstring& sid = UserSid(), bool legacy = false) {
+    const Objects objects(sid, legacy);
     if (!objects.Valid()) return false;
     const Handle owner(OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, objects.Name(ownerName).c_str()));
     if (!owner.value) return GetLastError() == ERROR_FILE_NOT_FOUND;
@@ -106,14 +113,20 @@ inline bool StopHost() {
     return false;
 }
 
+enum class TaskKind { tray, settings, legacyTray };
 enum class TaskState : wchar_t { absent = L'-', disabled = L'D', enabled = L'E', running = L'R' };
 
 class Task {
 public:
-    HRESULT Open() {
-        user_ = UserSid();
-        if (user_.empty()) return E_ACCESSDENIED;
-        name_ = L"HonorHardwareControl-" + user_;
+    HRESULT Open(TaskKind kind = TaskKind::tray, std::wstring sid = UserSid()) {
+        kind_ = kind;
+        user_ = std::move(sid);
+        PSID parsed{};
+        if (!ConvertStringSidToSidW(user_.c_str(), &parsed)) return E_INVALIDARG;
+        LocalFree(parsed);
+        const auto prefix = kind_ == TaskKind::settings ? L"HonorHardwareControl.Settings-" :
+            kind_ == TaskKind::legacyTray ? L"HonorHardwareControl-" : L"HonorHardwareControl.Tray-";
+        name_ = prefix + user_;
 
         HRESULT hr = CoCreateInstance(CLSID_TaskScheduler, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(service_.GetAddressOf()));
         if (FAILED(hr)) return hr;
@@ -147,7 +160,7 @@ public:
         if (SUCCEEDED(hr)) hr = launch->get_Arguments(&arguments);
         const bool owned = SUCCEEDED(hr) && path && arguments &&
             CompareStringOrdinal(path, -1, executable.c_str(), -1, TRUE) == CSTR_EQUAL &&
-            std::wstring_view(arguments) == L"--run";
+            std::wstring_view(arguments) == Arguments();
         SysFreeString(path);
         SysFreeString(arguments);
         if (!owned) return E_ACCESSDENIED;
@@ -176,7 +189,7 @@ public:
         if (SUCCEEDED(hr)) hr = definition->get_Principal(principal.GetAddressOf());
         if (SUCCEEDED(hr)) hr = principal->put_UserId(user.value);
         if (SUCCEEDED(hr)) hr = principal->put_LogonType(TASK_LOGON_INTERACTIVE_TOKEN);
-        if (SUCCEEDED(hr)) hr = principal->put_RunLevel(TASK_RUNLEVEL_LUA);
+        if (SUCCEEDED(hr)) hr = principal->put_RunLevel(kind_ == TaskKind::settings ? TASK_RUNLEVEL_HIGHEST : TASK_RUNLEVEL_LUA);
         if (SUCCEEDED(hr)) hr = definition->get_Settings(settings.GetAddressOf());
         if (SUCCEEDED(hr)) hr = settings->put_Enabled(enabled ? VARIANT_TRUE : VARIANT_FALSE);
         if (SUCCEEDED(hr)) hr = settings->put_MultipleInstances(TASK_INSTANCES_IGNORE_NEW);
@@ -184,25 +197,39 @@ public:
         if (SUCCEEDED(hr)) hr = settings->put_StopIfGoingOnBatteries(VARIANT_FALSE);
         if (SUCCEEDED(hr)) hr = settings->put_WakeToRun(VARIANT_FALSE);
         if (SUCCEEDED(hr)) hr = settings->put_ExecutionTimeLimit(Bstr(L"PT0S").value);
-        if (SUCCEEDED(hr)) hr = settings->put_RestartInterval(Bstr(L"PT1M").value);
-        if (SUCCEEDED(hr)) hr = settings->put_RestartCount(2);
-        if (SUCCEEDED(hr)) hr = definition->get_Triggers(triggers.GetAddressOf());
-        if (SUCCEEDED(hr)) hr = triggers->Create(TASK_TRIGGER_LOGON, trigger.GetAddressOf());
-        if (SUCCEEDED(hr)) hr = trigger.As(&logon);
-        if (SUCCEEDED(hr)) hr = logon->put_UserId(user.value);
+        if (kind_ == TaskKind::tray) {
+            if (SUCCEEDED(hr)) hr = settings->put_RestartInterval(Bstr(L"PT1M").value);
+            if (SUCCEEDED(hr)) hr = settings->put_RestartCount(2);
+            if (SUCCEEDED(hr)) hr = definition->get_Triggers(triggers.GetAddressOf());
+            if (SUCCEEDED(hr)) hr = triggers->Create(TASK_TRIGGER_LOGON, trigger.GetAddressOf());
+            if (SUCCEEDED(hr)) hr = trigger.As(&logon);
+            if (SUCCEEDED(hr)) hr = logon->put_UserId(user.value);
+        }
         if (SUCCEEDED(hr)) hr = definition->get_Actions(actions.GetAddressOf());
         if (SUCCEEDED(hr)) hr = actions->Create(TASK_ACTION_EXEC, action.GetAddressOf());
         if (SUCCEEDED(hr)) hr = action.As(&launch);
         if (SUCCEEDED(hr)) hr = launch->put_Path(Bstr(executable.c_str()).value);
-        if (SUCCEEDED(hr)) hr = launch->put_Arguments(Bstr(L"--run").value);
+        if (SUCCEEDED(hr)) hr = launch->put_Arguments(Bstr(Arguments()).value);
+        const auto directory = executable.substr(0, executable.find_last_of(L'\\'));
+        if (SUCCEEDED(hr)) hr = launch->put_WorkingDirectory(Bstr(directory.c_str()).value);
         if (FAILED(hr)) return hr;
 
         const VARIANT empty{};
         VARIANT account{};
         account.vt = VT_BSTR;
         account.bstrVal = user.value;
-        return folder_->RegisterTaskDefinition(Bstr(name_.c_str()).value, definition.Get(), TASK_CREATE_OR_UPDATE,
-            account, empty, TASK_LOGON_INTERACTIVE_TOKEN, empty, task.ReleaseAndGetAddressOf());
+        // The settings action is fixed by administrators. The tray task can be changed by its user.
+        const auto sddl = (kind_ == TaskKind::settings
+            ? L"O:SYG:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;"
+            : L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;") + user_ + L")";
+        const Bstr descriptor(sddl.c_str());
+        if (!descriptor.value) return E_OUTOFMEMORY;
+        VARIANT security{};
+        security.vt = VT_BSTR;
+        security.bstrVal = descriptor.value;
+        return folder_->RegisterTaskDefinition(Bstr(name_.c_str()).value, definition.Get(),
+            TASK_CREATE_OR_UPDATE | TASK_DONT_ADD_PRINCIPAL_ACE, account, empty,
+            TASK_LOGON_INTERACTIVE_TOKEN, security, task.ReleaseAndGetAddressOf());
     }
 
     HRESULT Remove() const {
@@ -217,8 +244,42 @@ public:
     }
 
 private:
+    const wchar_t* Arguments() const { return kind_ == TaskKind::settings ? settingsArgument : L"--run"; }
+
+    TaskKind kind_{};
     std::wstring user_, name_;
     ComPtr<ITaskService> service_;
     ComPtr<ITaskFolder> folder_;
 };
+
+inline bool ActivateSettingsWindow() {
+    const HWND window = FindWindowW(settingsWindowClass, nullptr);
+    if (!window) return false;
+    if (IsIconic(window)) ShowWindowAsync(window, SW_RESTORE);
+    if (!SetForegroundWindow(window)) {
+        FLASHWINFO flash{sizeof(flash), window, FLASHW_TRAY, 2, 0};
+        FlashWindowEx(&flash);
+    }
+    return true;
+}
+
+inline HRESULT OpenSettings(const std::wstring& executable) {
+    if (ActivateSettingsWindow()) return S_OK;
+    Task scheduler;
+    HRESULT hr = scheduler.Open(TaskKind::settings);
+    TaskState state{};
+    ComPtr<IRegisteredTask> task;
+    if (SUCCEEDED(hr)) hr = scheduler.Inspect(executable, state, task);
+    if (FAILED(hr)) return hr;
+    if (!task) return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+    if (state == TaskState::running) return S_OK;
+
+    hr = Task::Run(*task.Get());
+    if (hr == HRESULT_FROM_WIN32(ERROR_REQUEST_REFUSED)) {
+        TASK_STATE current{};
+        if (ActivateSettingsWindow() || (SUCCEEDED(task->get_State(&current)) &&
+            (current == TASK_STATE_RUNNING || current == TASK_STATE_QUEUED))) return S_OK;
+    }
+    return hr;
+}
 }

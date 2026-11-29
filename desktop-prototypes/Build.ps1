@@ -3,7 +3,7 @@
 param(
     [switch]$NativeOnly,
     [switch]$NoVendorAudio,
-    [switch]$RequireAdministrator,
+    [switch]$InstalledEdition,
     [ValidatePattern('^\d+\.\d+\.\d+$')][string]$ProductVersion,
     [string]$OutputRoot
 )
@@ -25,7 +25,7 @@ $nativeSource = Join-Path $root 'Win32.cpp'
 $nativeResource = Join-Path $root 'Win32.rc'
 $batch = Join-Path $nativeOut 'build-native.cmd'
 $versionOptions = ''
-$manifestOptions = if ($RequireAdministrator) { '/MANIFESTUAC:"level=''requireAdministrator'' uiAccess=''false''"' } else { '' }
+$nativeOptions = if ($InstalledEdition) { '/DHONOR_INSTALLED_EDITION' } else { '' }
 if ($ProductVersion) {
     $versionHeader = Join-Path $nativeOut 'HonorVersion.h'
     @(
@@ -40,7 +40,7 @@ call "$vcvars" >nul
 if errorlevel 1 exit /b 1
 rc.exe /nologo /i "$root" $versionOptions /fo Win32.res "$nativeResource"
 if errorlevel 1 exit /b 1
-cl.exe /nologo /std:c++17 /utf-8 /O2 /DNDEBUG /EHsc /MT "$nativeSource" Win32.res /Fo:Win32.obj /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED $manifestOptions user32.lib gdi32.lib comctl32.lib shell32.lib /DELAYLOAD:mf.dll /DELAYLOAD:mfplat.dll /DELAYLOAD:mfreadwrite.dll /OUT:HonorWin32.exe
+cl.exe /nologo /std:c++17 /utf-8 /O2 /DNDEBUG /EHsc /MT $nativeOptions "$nativeSource" Win32.res /Fo:Win32.obj /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED user32.lib gdi32.lib comctl32.lib shell32.lib /DELAYLOAD:mf.dll /DELAYLOAD:mfplat.dll /DELAYLOAD:mfreadwrite.dll /OUT:HonorWin32.exe
 if errorlevel 1 exit /b 1
 cl.exe /nologo /std:c++17 /utf-8 /O2 /DNDEBUG /EHsc /MT "$root\ReplacementProbe.cpp" /Fo:ReplacementProbe.obj /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib shell32.lib ole32.lib oleaut32.lib wbemuuid.lib hid.lib /OUT:"$out\Replacement\HonorReplacementProbe.exe"
 "@ | Set-Content -LiteralPath $batch -Encoding Ascii

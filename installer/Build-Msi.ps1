@@ -16,7 +16,7 @@ $variant = if ($TestFailure) { "$Version-failure" } else { $Version }
 $stage = Join-Path $PSScriptRoot "out\$variant"
 $null = New-Item -ItemType Directory -Path $stage -Force
 $nativeSource = Join-Path (Split-Path -Parent $PSScriptRoot) 'desktop-prototypes'
-& (Join-Path $nativeSource 'Build.ps1') -NativeOnly -NoVendorAudio -RequireAdministrator -ProductVersion $Version -OutputRoot $stage
+& (Join-Path $nativeSource 'Build.ps1') -NativeOnly -NoVendorAudio -InstalledEdition -ProductVersion $Version -OutputRoot $stage
 if ($LASTEXITCODE -ne 0) { throw 'Win32 compilation failed.' }
 
 $vswhere = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio\Installer\vswhere.exe'

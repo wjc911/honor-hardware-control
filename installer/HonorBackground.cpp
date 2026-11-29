@@ -2,6 +2,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <shellapi.h>
+#include <msi.h>
 #include <strsafe.h>
 #include <tlhelp32.h>
 
@@ -49,14 +50,13 @@ bool HonorHandlesHotkeys() {
     return false;
 }
 
-void OpenSettings(HWND window) {
-    if (const HWND existing = FindWindowW(L"HonorUiWin32", nullptr)) {
-        if (IsIconic(existing)) ShowWindowAsync(existing, SW_RESTORE);
-        SetForegroundWindow(existing);
-        return;
-    }
+HRESULT OpenSettingsWindow(HWND owner, bool quiet = false) {
     const auto executable = SettingsPath();
-    if (!executable.empty()) ShellExecuteW(window, L"open", executable.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    const HRESULT hr = executable.empty() ? E_UNEXPECTED : background::OpenSettings(executable);
+    if (FAILED(hr) && !quiet)
+        MessageBoxW(owner, L"Windows could not open the hardware settings for this account.",
+                    L"HONOR Hardware Control", MB_OK | MB_ICONERROR);
+    return hr;
 }
 
 void UpdateTray(HWND window, DWORD message) {
@@ -85,11 +85,11 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM value, LPARAM data)
     }
     if (message == trayMessage) {
         const UINT action = LOWORD(data);
-        if (action == NIN_SELECT || action == NIN_KEYSELECT) OpenSettings(window);
+        if (action == NIN_SELECT || action == NIN_KEYSELECT) OpenSettingsWindow(window);
         return 0;
     }
     if (message == openSettings) {
-        if (LocalDesktop() && !HonorHandlesHotkeys()) OpenSettings(window);
+        if (LocalDesktop() && !HonorHandlesHotkeys()) OpenSettingsWindow(window);
         return 0;
     }
     if (message == WM_CLOSE || (message == WM_ENDSESSION && value)) {
@@ -130,6 +130,34 @@ void Listen(HWND window, HANDLE stop) {
     CoUninitialize();
 }
 
+void RemoveLegacyInstallation() {
+    // This component GUID is specific to the old per-user package.
+    const auto installerLibrary = LoadLibraryExW(L"msi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!installerLibrary) return;
+    const auto enumerate = reinterpret_cast<decltype(&MsiEnumClientsExW)>(GetProcAddress(installerLibrary, "MsiEnumClientsExW"));
+    wchar_t product[39]{};
+    const bool found = enumerate && enumerate(legacySettingsComponent, nullptr,
+        MSIINSTALLCONTEXT_USERUNMANAGED, 0, product, nullptr, nullptr, nullptr) == ERROR_SUCCESS;
+    FreeLibrary(installerLibrary);
+    if (!found) return;
+    wchar_t directory[MAX_PATH]{};
+    const auto length = GetSystemDirectoryW(directory, ARRAYSIZE(directory));
+    if (!length || length >= ARRAYSIZE(directory)) return;
+    const auto installer = std::wstring(directory) + L"\\msiexec.exe";
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        auto command = L"\"" + installer + L"\" /x " + product + L" /qn /norestart";
+        STARTUPINFOW startup{sizeof(startup)};
+        PROCESS_INFORMATION process{};
+        if (!CreateProcessW(installer.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+            nullptr, nullptr, &startup, &process)) return;
+        const Handle child(process.hProcess), thread(process.hThread);
+        DWORD exitCode{};
+        if (WaitForSingleObject(child.value, INFINITE) != WAIT_OBJECT_0 ||
+            !GetExitCodeProcess(child.value, &exitCode) || exitCode != ERROR_INSTALL_ALREADY_RUNNING) return;
+        Sleep(750); // The new package's MSI session may hold the installer lock just after commit.
+    }
+}
+
 int Hold(HINSTANCE instance) {
     Objects objects;
     if (!objects.Valid()) return 2;
@@ -140,12 +168,13 @@ int Hold(HINSTANCE instance) {
     if (ownership != WAIT_OBJECT_0 && ownership != WAIT_ABANDONED) return 2;
     const Handle stop(CreateEventW(objects.Security(), TRUE, FALSE, objects.Name(stopName).c_str()));
     const Handle ready(CreateEventW(objects.Security(), TRUE, FALSE, objects.Name(readyName).c_str()));
-    if (!stop.value || !ready.value || !ResetEvent(stop.value) || !ResetEvent(ready.value)) return 3;
+    const Handle migrate(CreateEventW(objects.Security(), FALSE, FALSE, objects.Name(migrateName).c_str()));
+    if (!stop.value || !ready.value || !migrate.value || !ResetEvent(stop.value) || !ResetEvent(ready.value)) return 3;
     taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     WNDCLASSW type{};
     type.hInstance = instance;
     type.lpfnWndProc = Procedure;
-    type.lpszClassName = L"HonorHardwareControlBackground";
+    type.lpszClassName = L"HonorHardwareControlTray";
     if (!RegisterClassW(&type)) return 4;
     const HWND window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, type.lpszClassName, nullptr,
                                        WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, instance, nullptr);
@@ -167,9 +196,22 @@ int Hold(HINSTANCE instance) {
     const bool announced = SetEvent(ready.value) != FALSE;
     bool running = announced;
     DWORD wait = WAIT_OBJECT_0;
+    const HANDLE events[]{stop.value, migrate.value};
+    bool migrationStarted = false;
     while (running) {
-        wait = MsgWaitForMultipleObjects(1, &stop.value, FALSE, INFINITE, QS_ALLINPUT);
-        if (wait != WAIT_OBJECT_0 + 1) break;
+        wait = MsgWaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, INFINITE, QS_ALLINPUT);
+        if (wait == WAIT_OBJECT_0 + 1) {
+            if (!migrationStarted) {
+                try {
+                    std::thread(RemoveLegacyInstallation).detach();
+                    migrationStarted = true;
+                } catch (const std::system_error&) {
+                    // The previously installed package remains available if cleanup cannot start.
+                }
+            }
+            continue;
+        }
+        if (wait != WAIT_OBJECT_0 + ARRAYSIZE(events)) break;
         MSG message{};
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
             if (message.message == WM_QUIT) { running = false; break; }
@@ -221,13 +263,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     const std::wstring mode = count >= 2 ? args[1] : L"";
     const bool quiet = count == 3 && std::wstring_view(args[2]) == L"--quiet";
     LocalFree(args);
-    if (count != 2 && !(quiet && (mode == L"--enable" || mode == L"--disable"))) return 2;
+    if (count != 2 && !(quiet && (mode == L"--enable" || mode == L"--disable" || mode == L"--open"))) return 2;
     if (mode == L"--status") return background::Ready() ? 0 : 1;
     if (mode == L"--stop") return background::StopHost() ? 0 : 1;
     const auto com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (FAILED(com)) return 2;
     int result = 2;
     if (mode == L"--run") result = Hold(instance);
+    else if (mode == L"--open") result = static_cast<int>(OpenSettingsWindow(nullptr, quiet));
     else if (mode == L"--enable" || mode == L"--disable") {
         const bool enabled = mode == L"--enable";
         const HRESULT hr = Configure(enabled);

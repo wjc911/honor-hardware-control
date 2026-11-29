@@ -34,6 +34,13 @@
 #include "NativeRegistryWatch.h"
 #include "UiModel.generated.h"
 
+#ifdef HONOR_INSTALLED_EDITION
+#include <exdisp.h>
+#include <shlobj.h>
+#include <shlguid.h>
+#include "../installer/BackgroundTask.h"
+#endif
+
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
@@ -2266,8 +2273,51 @@ bool CheckDraft() {
 bool failReadback = false;
 std::wstring helpText, helpSource;
 
+#ifdef HONOR_INSTALLED_EDITION
+void OpenWithExplorer(const wchar_t* path) {
+    using background::ComPtr;
+    const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(init)) return;
+    {
+        ComPtr<IShellWindows> shellWindows;
+        ComPtr<IDispatch> desktop, viewDispatch, application;
+        ComPtr<IServiceProvider> services;
+        ComPtr<IShellBrowser> browser;
+        ComPtr<IShellView> view;
+        ComPtr<IShellFolderViewDual> folder;
+        ComPtr<IShellDispatch2> shell;
+        VARIANT location{}, empty{};
+        location.vt = VT_I4;
+        location.lVal = CSIDL_DESKTOP;
+        long windowId{};
+        HRESULT hr = CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER,
+            IID_PPV_ARGS(shellWindows.GetAddressOf()));
+        if (SUCCEEDED(hr)) hr = shellWindows->FindWindowSW(&location, &empty, SWC_DESKTOP,
+            &windowId, SWFO_NEEDDISPATCH, desktop.GetAddressOf());
+        if (hr == S_OK && desktop) hr = desktop.As(&services);
+        else hr = E_FAIL;
+        if (SUCCEEDED(hr)) hr = services->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(browser.GetAddressOf()));
+        if (SUCCEEDED(hr)) hr = browser->QueryActiveShellView(view.GetAddressOf());
+        if (SUCCEEDED(hr)) hr = view->GetItemObject(SVGIO_BACKGROUND, IID_PPV_ARGS(viewDispatch.GetAddressOf()));
+        if (SUCCEEDED(hr)) hr = viewDispatch.As(&folder);
+        if (SUCCEEDED(hr)) hr = folder->get_Application(application.GetAddressOf());
+        if (SUCCEEDED(hr)) hr = application.As(&shell);
+        if (SUCCEEDED(hr)) {
+            VARIANT show{};
+            show.vt = VT_I4;
+            show.lVal = SW_SHOWNORMAL;
+            shell->ShellExecute(background::Bstr(path).value, empty, empty, empty, show);
+        }
+    }
+    CoUninitialize();
+}
+#endif
+
 void OpenSource() {
     if (helpSource.empty()) return;
+#ifdef HONOR_INSTALLED_EDITION
+    if (helpSource.rfind(L"https://", 0) == 0) OpenWithExplorer(helpSource.c_str());
+#else
     if (helpSource.rfind(L"https://", 0) == 0) {
         ShellExecuteW(dialog, L"open", helpSource.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         return;
@@ -2276,6 +2326,7 @@ void OpenSource() {
     if (!GetModuleFileNameW(nullptr, module, MAX_PATH)) return;
     const auto reference = std::filesystem::path(module).parent_path().parent_path().parent_path().parent_path() / helpSource;
     ShellExecuteW(dialog, L"open", reference.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+#endif
 }
 
 void LayoutDialog() {
@@ -2437,6 +2488,9 @@ void ShowDialog(bool review) {
 void OpenHelp(std::wstring title, std::wstring message, std::wstring source) {
     dialogTitle = std::move(title);
     helpText = std::move(message);
+#ifdef HONOR_INSTALLED_EDITION
+    if (source.rfind(L"https://", 0) != 0) source.clear();
+#endif
     helpSource = std::move(source);
     ShowDialog(false);
 }
@@ -2722,9 +2776,15 @@ LRESULT CALLBACK Procedure(HWND handle, UINT message, WPARAM wParam, LPARAM lPar
     return DefWindowProcW(handle, message, wParam, lParam);
 }
 
+#ifdef HONOR_INSTALLED_EDITION
+constexpr auto mainWindowClass = background::settingsWindowClass;
+#else
+constexpr wchar_t mainWindowClass[] = L"HonorUiWin32";
+#endif
+
 bool Register(HINSTANCE instance) {
     const struct {const wchar_t* name; WNDPROC proc;} kinds[] = {
-        {L"HonorUiWin32", Procedure}, {L"HonorUiPane", PanelProcedure}, {L"HonorUiDialog", DialogProcedure}
+        {mainWindowClass, Procedure}, {L"HonorUiPane", PanelProcedure}, {L"HonorUiDialog", DialogProcedure}
     };
     for (const auto& kind : kinds) {
         WNDCLASSW wc{};
@@ -2739,6 +2799,9 @@ bool Register(HINSTANCE instance) {
 }
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
+#ifdef HONOR_INSTALLED_EDITION
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+#endif
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     int count = 0;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &count);
@@ -2766,13 +2829,37 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         LocalFree(argv);
         return devices::HoldDesktopReadingMode();
     }
+    demo = argv && count >= 2 && (argv[1] == L"--demo"sv || argv[1] == L"--bench"sv);
+    elevated = devices::HasAdministratorToken();
+#ifdef HONOR_INSTALLED_EDITION
+    if (!demo && !elevated) {
+        const bool scheduledLaunch = argv && count == 2 && argv[1] == std::wstring_view(background::settingsArgument);
+        LocalFree(argv);
+        if (scheduledLaunch) return ERROR_ELEVATION_REQUIRED;
+        const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        HRESULT hr = init;
+        if (SUCCEEDED(init)) {
+            const auto path = background::ModulePath();
+            hr = path.empty() ? E_UNEXPECTED : background::OpenSettings(path);
+            CoUninitialize();
+        }
+        if (FAILED(hr)) MessageBoxW(nullptr, L"Windows could not open the hardware settings for this account.",
+            L"HONOR Hardware Control", MB_OK | MB_ICONERROR);
+        return FAILED(hr) ? 5 : 0;
+    }
+    const background::Handle instanceLock(demo ? nullptr :
+        CreateMutexW(nullptr, FALSE, L"Local\\HonorHardwareControl.SettingsWindow"));
+    const DWORD lockStatus = GetLastError();
+    if (!demo && (!instanceLock.value || lockStatus == ERROR_ALREADY_EXISTS)) {
+        LocalFree(argv);
+        return background::ActivateSettingsWindow() || lockStatus == ERROR_ALREADY_EXISTS ? 0 : 5;
+    }
+#endif
     const INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_BAR_CLASSES};
     InitCommonControlsEx(&controls);
     SelectUiLanguage();
     theme.Reset(static_cast<int>(GetDpiForSystem()));
     editFont = theme.body;
-    demo = argv && count >= 2 && (argv[1] == L"--demo"sv || argv[1] == L"--bench"sv);
-    elevated = devices::HasAdministratorToken();
     if (argv && count == 3 && std::wstring_view(argv[1]) == L"--bench") {
         const std::wstring token = L"Local\\HonorUi-" + std::wstring(argv[2]);
         readyEvent = OpenEventW(EVENT_MODIFY_STATE, FALSE, (token+L"-ready").c_str());
@@ -2805,7 +2892,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     }
     if (!Register(instance)) return 3;
     window = CreateWindowExW(WS_EX_CONTROLPARENT | UiDirection() | (readyEvent ? WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW : 0),
-        L"HonorUiWin32", tr(L"HONOR 硬件控制"), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        mainWindowClass, tr(L"HONOR 硬件控制"), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, Px(940), Px(685), nullptr, nullptr, instance, nullptr);
     if (!window) return 4;
     if (readyEvent) SetPropW(window, L"HonorUi.Locale", reinterpret_cast<HANDLE>(uiLanguage+1));

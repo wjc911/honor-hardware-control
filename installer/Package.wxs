@@ -1,47 +1,41 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="HONOR Hardware Control" Manufacturer="HONOR Hardware Control Project"
-           Version="$(var.Version)" Scope="perUser" UpgradeCode="17D617FB-4E1C-40B9-98CE-8CBB49F80751">
+           Version="$(var.Version)" Scope="perMachine" UpgradeCode="17D617FB-4E1C-40B9-98CE-8CBB49F80751">
     <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version is already installed." />
     <MediaTemplate EmbedCab="yes" />
     <Property Id="MSIDISABLERMRESTART" Value="1" />
-    <Property Id="BACKGROUND_AUTO_SETUP">
-      <RegistrySearch Id="FindBackgroundAutoSetup" Root="HKCU" Key="Software\HonorHardwareControl\Installer"
-                      Name="BackgroundAutoSetup" Type="raw" />
-    </Property>
+    <Property Id="MSIUSEREALADMINDETECTION" Value="1" />
+    <Launch Condition="Installed OR AdminUser" Message="Install HONOR Hardware Control from your Windows administrator account." />
     <Icon Id="HardwareControlIcon" SourceFile="$(var.AppIcon)" />
     <Property Id="ARPPRODUCTICON" Value="HardwareControlIcon" />
 
-    <StandardDirectory Id="LocalAppDataFolder">
-      <Directory Id="ProgramsFolder" Name="Programs">
-        <Directory Id="APPFOLDER" Name="HonorHardwareControl">
-          <Component Id="SettingsExecutable" Guid="9266C809-024F-4CDF-BE47-75B94B36A017">
-            <File Id="SettingsFile" Source="$(var.NativeExe)" />
-            <RemoveFolder Id="CleanAppFolder" On="uninstall" />
-            <RegistryValue Root="HKCU" Key="Software\HonorHardwareControl\Installer" Name="Settings"
-                           Type="integer" Value="1" KeyPath="yes" />
-          </Component>
-          <Component Id="BackgroundExecutable" Guid="8C0D0818-9076-45B0-A0F9-AB798BCBAC2D">
-            <File Id="BackgroundFile" Source="$(var.BackgroundExe)" />
-            <RegistryValue Root="HKCU" Key="Software\HonorHardwareControl\Installer" Name="Background"
-                           Type="integer" Value="1" KeyPath="yes" />
-            <RegistryValue Root="HKCU" Key="Software\HonorHardwareControl\Installer" Name="BackgroundAutoSetup"
-                           Type="integer" Value="1" />
-          </Component>
-        </Directory>
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="AppFolder" Name="HonorHardwareControl">
+        <Component Id="SettingsExecutable" Guid="EAF7DB36-4D52-424B-B7F3-1C1BBA113F03">
+          <File Id="SettingsFile" Source="$(var.NativeExe)" KeyPath="yes" />
+          <RemoveFolder Id="CleanAppFolder" On="uninstall" />
+        </Component>
+        <Component Id="BackgroundExecutable" Guid="6B9F5B0B-6F48-4045-9400-EB7F7238738E">
+          <File Id="BackgroundFile" Source="$(var.BackgroundExe)" KeyPath="yes" />
+        </Component>
+        <Component Id="TaskOwner" Guid="E363CED7-2D9D-4B30-9EE6-7BC447CC8A81">
+          <RegistryValue Root="HKLM" Key="Software\HonorHardwareControl\Installer" Name="TaskOwner"
+                         Type="string" Value="[InstallerTaskOwner]" KeyPath="yes" />
+        </Component>
       </Directory>
     </StandardDirectory>
 
     <StandardDirectory Id="ProgramMenuFolder">
       <Directory Id="MenuFolder" Name="HONOR Hardware Control">
-        <Component Id="Menu" Guid="E074E9DB-C6ED-4591-A7A3-A46828B14558">
-          <Shortcut Id="SettingsMenu" Name="HONOR Hardware Control" Target="[#SettingsFile]"
-                    WorkingDirectory="APPFOLDER" Icon="HardwareControlIcon" />
+        <Component Id="Menu" Guid="E9818390-633B-4DF4-AEA2-4D6FA5765A63">
+          <Shortcut Id="SettingsMenu" Name="HONOR Hardware Control" Target="[#BackgroundFile]"
+                    Arguments="--open" WorkingDirectory="AppFolder" Icon="HardwareControlIcon" />
           <Shortcut Id="EnableMenu" Name="Enable HONOR hotkeys at sign-in" Target="[#BackgroundFile]"
-                    Arguments="--enable" WorkingDirectory="APPFOLDER" />
+                    Arguments="--enable" WorkingDirectory="AppFolder" />
           <Shortcut Id="DisableMenu" Name="Disable HONOR background hotkeys" Target="[#BackgroundFile]"
-                    Arguments="--disable" WorkingDirectory="APPFOLDER" />
+                    Arguments="--disable" WorkingDirectory="AppFolder" />
           <RemoveFolder Id="CleanMenu" On="uninstall" />
-          <RegistryValue Root="HKCU" Key="Software\HonorHardwareControl\Installer" Name="Shortcuts"
+          <RegistryValue Root="HKLM" Key="Software\HonorHardwareControl\Installer" Name="Shortcuts"
                          Type="integer" Value="1" KeyPath="yes" />
         </Component>
       </Directory>
@@ -50,18 +44,21 @@
     <Feature Id="Main" Title="HONOR Hardware Control" Level="1">
       <ComponentRef Id="SettingsExecutable" />
       <ComponentRef Id="BackgroundExecutable" />
+      <ComponentRef Id="TaskOwner" />
       <ComponentRef Id="Menu" />
     </Feature>
 
     <Binary Id="Maintenance" SourceFile="$(var.ActionsDll)" />
     <CustomAction Id="InspectBackground" BinaryRef="Maintenance" DllEntry="InspectBackground" />
-    <CustomAction Id="RestoreBackground" BinaryRef="Maintenance" DllEntry="RestoreBackground" Execute="rollback" />
-    <CustomAction Id="StopBackground" BinaryRef="Maintenance" DllEntry="StopBackground" Execute="deferred" />
-    <CustomAction Id="ApplyBackground" BinaryRef="Maintenance" DllEntry="ApplyBackground" Execute="deferred" />
-    <CustomAction Id="StopNewBackground" BinaryRef="Maintenance" DllEntry="StopNewBackground" Execute="rollback" />
-    <CustomAction Id="StartBackground" BinaryRef="Maintenance" DllEntry="StartBackground" Execute="deferred" />
+    <CustomAction Id="RestoreBackground" BinaryRef="Maintenance" DllEntry="RestoreBackground" Execute="rollback" Impersonate="no" />
+    <CustomAction Id="StopBackground" BinaryRef="Maintenance" DllEntry="StopBackground" Execute="deferred" Impersonate="no" />
+    <CustomAction Id="ApplyBackground" BinaryRef="Maintenance" DllEntry="ApplyBackground" Execute="deferred" Impersonate="no" />
+    <CustomAction Id="StopNewBackground" BinaryRef="Maintenance" DllEntry="StopNewBackground" Execute="rollback" Impersonate="no" />
+    <CustomAction Id="StartBackground" BinaryRef="Maintenance" DllEntry="StartBackground" Execute="deferred" Impersonate="no" />
+    <CustomAction Id="SignalLegacyCleanup" BinaryRef="Maintenance" DllEntry="SignalLegacyCleanup"
+                  Execute="commit" Impersonate="no" Return="ignore" />
     <?if $(var.TestFailure) = yes ?>
-    <CustomAction Id="RejectTestUpgrade" BinaryRef="Maintenance" DllEntry="RejectTestUpgrade" Execute="deferred" />
+    <CustomAction Id="RejectTestUpgrade" BinaryRef="Maintenance" DllEntry="RejectTestUpgrade" Execute="deferred" Impersonate="no" />
     <?endif?>
     <InstallExecuteSequence>
       <Custom Action="InspectBackground" Before="InstallValidate" Condition="NOT UPGRADINGPRODUCTCODE" />
@@ -72,6 +69,9 @@
       <Custom Action="StartBackground" After="ApplyBackground" Condition="NOT UPGRADINGPRODUCTCODE AND REMOVE &lt;&gt; &quot;ALL&quot;" />
       <?if $(var.TestFailure) = yes ?>
       <Custom Action="RejectTestUpgrade" After="StartBackground" Condition="NOT UPGRADINGPRODUCTCODE AND REMOVE &lt;&gt; &quot;ALL&quot;" />
+      <Custom Action="SignalLegacyCleanup" After="RejectTestUpgrade" Condition="NOT UPGRADINGPRODUCTCODE AND REMOVE &lt;&gt; &quot;ALL&quot;" />
+      <?else?>
+      <Custom Action="SignalLegacyCleanup" After="StartBackground" Condition="NOT UPGRADINGPRODUCTCODE AND REMOVE &lt;&gt; &quot;ALL&quot;" />
       <?endif?>
     </InstallExecuteSequence>
   </Package>
