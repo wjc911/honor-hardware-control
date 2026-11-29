@@ -27,7 +27,7 @@ function PackageValue([string]$Msi, [string]$Name) {
     $database = (New-Object -ComObject WindowsInstaller.Installer).OpenDatabase($Msi, 0)
     $query = 'SELECT Value FROM Property WHERE Property = ''{0}''' -f $Name
     $view = $database.OpenView($query)
-    $view.Execute()
+    $null = $view.Execute()
     $view.Fetch().StringData(1).Trim()
 }
 
@@ -129,7 +129,7 @@ try {
     Assert ((Background-Code '--status') -eq 1) 'First install started the background host'
     Test-SettingsLaunch
 
-    $null = New-Item -Path $prefs -Force
+    if (!(Test-Path -LiteralPath $prefs)) { $null = New-Item -Path $prefs }
     New-ItemProperty -LiteralPath $prefs -Name Language -Value 'ja' -PropertyType String -Force | Out-Null
     $enableStatus = Background-Code '--enable --quiet'
     Assert ($enableStatus -eq 0) ('Could not register and start the logon task (0x{0:X8})' -f $enableStatus)
