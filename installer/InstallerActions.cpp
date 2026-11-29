@@ -39,14 +39,16 @@ UINT Fail(MSIHANDLE install, const wchar_t* text, HRESULT code) {
     return ERROR_INSTALL_FAILURE;
 }
 
-bool SettingsExecutableInUse(const std::wstring& path) {
+bool ExecutableInUse(const std::wstring& path) {
+    const auto end = path.find_last_of(L'\\');
+    const wchar_t* name = path.c_str() + (end == std::wstring::npos ? 0 : end + 1);
     const HANDLE raw = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (raw == INVALID_HANDLE_VALUE) return true;
     const Handle snapshot(raw);
     PROCESSENTRY32W entry{sizeof(entry)};
     if (!Process32FirstW(snapshot.value, &entry)) return true;
     do {
-        if (CompareStringOrdinal(entry.szExeFile, -1, L"HonorWin32.exe", -1, TRUE) != CSTR_EQUAL) continue;
+        if (CompareStringOrdinal(entry.szExeFile, -1, name, -1, TRUE) != CSTR_EQUAL) continue;
         const Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID));
         wchar_t executable[32768]{};
         DWORD length = ARRAYSIZE(executable);
@@ -81,10 +83,18 @@ UINT ChangeBackground(MSIHANDLE install, Stage stage) {
 
     switch (stage) {
     case Stage::stop:
-        if (SettingsExecutableInUse(directory + L"HonorWin32.exe"))
+        if (ExecutableInUse(directory + L"HonorWin32.exe"))
             return Fail(install, L"Close Hardware Control and stop active display or fan controls before maintenance", E_ACCESSDENIED);
         if (task) hr = task->put_Enabled(VARIANT_FALSE);
         if (SUCCEEDED(hr) && !StopHost()) hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        if (SUCCEEDED(hr)) {
+            const auto deadline = GetTickCount64() + 5000;
+            while (ExecutableInUse(executable)) {
+                if (GetTickCount64() >= deadline)
+                    return Fail(install, L"The old background executable did not exit", HRESULT_FROM_WIN32(ERROR_TIMEOUT));
+                Sleep(50);
+            }
+        }
         if (SUCCEEDED(hr) && remove && task) hr = scheduler.Remove();
         break;
     case Stage::apply:
@@ -114,6 +124,8 @@ extern "C" __declspec(dllexport) UINT __stdcall InspectBackground(MSIHANDLE inst
     auto directory = Property(install, L"APPFOLDER");
     if (directory.empty()) return Fail(install, L"Missing installation directory", E_INVALIDARG);
     if (directory.back() != L'\\') directory.push_back(L'\\');
+    if (ExecutableInUse(directory + L"HonorWin32.exe"))
+        return Fail(install, L"Close Hardware Control and stop active display or fan controls before maintenance", E_ACCESSDENIED);
     const ComApartment com;
     Task scheduler;
     HRESULT hr = com.result;

@@ -57,7 +57,7 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM value, LPARAM data)
         }
         return 0;
     }
-    if (message == WM_ENDSESSION && value) {
+    if (message == WM_CLOSE || (message == WM_ENDSESSION && value)) {
         PostQuitMessage(0);
         return 0;
     }
@@ -114,6 +114,7 @@ int Hold(HINSTANCE instance) {
     const HWND window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, type.lpszClassName, nullptr,
                                        WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, instance, nullptr);
     if (!window) return 4;
+    RegisterApplicationRestart(L"--run", RESTART_NO_CRASH | RESTART_NO_HANG | RESTART_NO_REBOOT);
     std::thread listener;
     if (devices::IsCharacterizedHonor()) {
         HANDLE copy{};

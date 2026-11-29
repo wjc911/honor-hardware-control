@@ -3,7 +3,7 @@
            Version="$(var.Version)" Scope="perUser" UpgradeCode="17D617FB-4E1C-40B9-98CE-8CBB49F80751">
     <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version is already installed." />
     <MediaTemplate EmbedCab="yes" />
-    <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
+    <Property Id="MSIDISABLERMRESTART" Value="1" />
     <Icon Id="HardwareControlIcon" SourceFile="$(var.AppIcon)" />
     <Property Id="ARPPRODUCTICON" Value="HardwareControlIcon" />
 
@@ -57,7 +57,7 @@
     <CustomAction Id="RejectTestUpgrade" BinaryRef="Maintenance" DllEntry="RejectTestUpgrade" Execute="deferred" />
     <?endif?>
     <InstallExecuteSequence>
-      <Custom Action="InspectBackground" Before="InstallInitialize" Condition="NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="InspectBackground" Before="InstallValidate" Condition="NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="RestoreBackground" Before="StopBackground" Condition="NOT UPGRADINGPRODUCTCODE AND (Installed OR WIX_UPGRADE_DETECTED)" />
       <Custom Action="StopBackground" Before="RemoveFiles" Condition="NOT UPGRADINGPRODUCTCODE AND (Installed OR WIX_UPGRADE_DETECTED)" />
       <Custom Action="ApplyBackground" After="InstallFiles" Condition="NOT UPGRADINGPRODUCTCODE AND NOT (REMOVE = &quot;ALL&quot;) AND (Installed OR WIX_UPGRADE_DETECTED)" />
