@@ -159,7 +159,7 @@ public:
 
     HANDLE Event() const { return read_.hEvent; }
 
-    void FinishRead(bool activeDesktop) {
+    void FinishRead(HWND origin, bool activeDesktop) {
         DWORD received{};
         const bool completed = GetOverlappedResult(device_, &read_, &received, FALSE) != FALSE;
         pending_ = false;
@@ -171,7 +171,7 @@ public:
         const bool volume = received == sizeof(report_) && report_[0] == 0x0E && report_[1] == 0x04 &&
             (direction == 1 || direction == 2);
         if (!Queue()) Close();
-        if (volume && activeDesktop) hotkeys::AdjustVolume(direction == 1);
+        if (volume && activeDesktop) hotkeys::AdjustVolume(origin, direction == 1);
     }
 
 private:

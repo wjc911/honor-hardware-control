@@ -27,22 +27,15 @@ inline ComPtr<IAudioEndpointVolume> DefaultVolume(EDataFlow flow) {
     return devices ? DefaultVolume(*devices.Get(), flow) : ComPtr<IAudioEndpointVolume>{};
 }
 
-inline void AdjustVolume(bool increase) {
-    const WORD key = increase ? VK_VOLUME_UP : VK_VOLUME_DOWN;
-    INPUT input[2]{};
-    for (auto& event : input) {
-        event.type = INPUT_KEYBOARD;
-        event.ki.wVk = key;
-        event.ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
-    }
-    input[1].ki.dwFlags |= KEYEVENTF_KEYUP;
-    const UINT dispatched = SendInput(ARRAYSIZE(input), input, sizeof(INPUT));
-    if (dispatched != 0) {
-        if (dispatched == 1) SendInput(1, &input[1], sizeof(INPUT));
+inline void AdjustVolume(HWND origin, bool increase) {
+    if (GetShellWindow()) {
+        // A top-level window forwards an unhandled application command to the shell.
+        const WORD command = increase ? APPCOMMAND_VOLUME_UP : APPCOMMAND_VOLUME_DOWN;
+        DefWindowProcW(origin, WM_APPCOMMAND, reinterpret_cast<WPARAM>(origin),
+                       MAKELPARAM(0, command | FAPPCOMMAND_KEY));
         return;
     }
 
-    // A higher-integrity foreground window can block media key injection.
     const auto endpoint = DefaultVolume(eRender);
     if (endpoint) {
         if (increase) endpoint->VolumeStepUp(nullptr);

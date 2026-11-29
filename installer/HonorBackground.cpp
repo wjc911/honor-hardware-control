@@ -240,7 +240,7 @@ int Hold(HINSTANCE instance) {
             continue;
         }
         if (count == ARRAYSIZE(events) && wait == WAIT_OBJECT_0 + 2) {
-            edgeInput.FinishRead(LocalDesktop());
+            edgeInput.FinishRead(window, LocalDesktop());
             continue;
         }
         if (wait != WAIT_OBJECT_0 + count) break;
