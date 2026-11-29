@@ -1,0 +1,3 @@
+#include "AppResource.h"
+
+IDI_HARDWARE_CONTROL ICON "branding/HardwareControl.ico"
