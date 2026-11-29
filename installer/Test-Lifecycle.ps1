@@ -44,7 +44,7 @@ public static class HonorInstallerProduct {
 function InstalledVersion([string]$Product) {
     $result = New-Object Text.StringBuilder 128
     [uint32]$characters = $result.Capacity
-    $status = [HonorInstallerProduct]::MsiGetProductInfoExW($Product, $null, 2, 'VersionString', $result, [ref]$characters)
+    $status = [HonorInstallerProduct]::MsiGetProductInfoExW($Product, $sid, 2, 'VersionString', $result, [ref]$characters)
     if ($status -eq 1605) { return '' }
     Assert ($status -eq 0) "Per-user Windows Installer query failed for $Product with error $status"
     $result.ToString()
@@ -63,7 +63,31 @@ function Invoke-Msi([string]$Action, [string]$Target, [string]$Step, [int]$Expec
 }
 
 function Background-Code([string]$Arguments) {
-    (Start-Process -FilePath $background -ArgumentList $Arguments -WindowStyle Hidden -Wait -PassThru).ExitCode
+    $process = Start-Process -FilePath $background -ArgumentList $Arguments -WindowStyle Hidden -PassThru
+    if (!$process.WaitForExit(10000)) {
+        $process.Kill()
+        $null = $process.WaitForExit(4000)
+        throw "Background command timed out: $Arguments"
+    }
+    $process.ExitCode
+}
+
+function Test-SettingsLaunch {
+    $token = [Guid]::NewGuid().ToString('N')
+    $ready = [Threading.EventWaitHandle]::new($false,[Threading.EventResetMode]::ManualReset,"Local\HonorUi-$token-ready")
+    $process = $null
+    try {
+        $process = Start-Process -FilePath $front -ArgumentList "--bench $token" -WindowStyle Hidden -PassThru
+        Assert ($ready.WaitOne(10000)) 'Installed settings window did not initialize'
+        Assert (!$process.HasExited) 'Installed settings process exited unexpectedly'
+        Write-Host 'Installed settings window launch passed'
+    } finally {
+        if ($process -and !$process.HasExited -and !($process.CloseMainWindow() -and $process.WaitForExit(6000))) {
+            $process.Kill()
+            $null = $process.WaitForExit(4000)
+        }
+        $ready.Dispose()
+    }
 }
 
 function Wait-Ready([bool]$Running) {
@@ -103,10 +127,12 @@ try {
     Assert-Installed $firstProduct $firstVersion
     Assert (!(Get-OwnTask)) 'First install enabled startup without opt-in'
     Assert ((Background-Code '--status') -eq 1) 'First install started the background host'
+    Test-SettingsLaunch
 
     $null = New-Item -Path $prefs -Force
     New-ItemProperty -LiteralPath $prefs -Name Language -Value 'ja' -PropertyType String -Force | Out-Null
-    Assert ((Background-Code '--enable --quiet') -eq 0) 'Could not register and start the logon task'
+    $enableStatus = Background-Code '--enable --quiet'
+    Assert ($enableStatus -eq 0) ('Could not register and start the logon task (0x{0:X8})' -f $enableStatus)
     Wait-Ready $true
     $task = Get-OwnTask
     Assert ($task.State -eq 'Running') 'Windows Task Scheduler does not report Running'

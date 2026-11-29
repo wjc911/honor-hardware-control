@@ -72,6 +72,8 @@ void Listen(HWND window, HANDLE stop) {
         ComPtr<IEnumWbemClassObject> events;
         const Bstr wql(L"WQL"), query(L"SELECT InstanceName FROM OemWMIEvent WHERE Active=TRUE AND Force=650");
         if (SUCCEEDED(devices::ConnectWmi(service)) &&
+            SUCCEEDED(CoSetProxyBlanket(service.Get(), RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, nullptr,
+                                       RPC_C_AUTHN_LEVEL_PKT_PRIVACY, RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE)) &&
             SUCCEEDED(service->ExecNotificationQuery(wql.value, query.value,
                 WBEM_FLAG_RETURN_IMMEDIATELY | WBEM_FLAG_FORWARD_ONLY, nullptr, events.GetAddressOf()))) {
             while (WaitForSingleObject(stop, 0) == WAIT_TIMEOUT) {
@@ -189,7 +191,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command, int) {
                 enabled ? L"Background hotkeys are enabled at sign-in." : L"Background hotkeys have been disabled.";
             MessageBoxW(nullptr, message, L"HONOR Hardware Control", MB_OK | (FAILED(hr) ? MB_ICONERROR : MB_ICONINFORMATION));
         }
-        result = SUCCEEDED(hr) ? 0 : 3;
+        result = SUCCEEDED(hr) ? 0 : static_cast<int>(hr);
     }
     CoUninitialize();
     return result;
