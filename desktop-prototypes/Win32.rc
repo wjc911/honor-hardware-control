@@ -1,3 +1,7 @@
 #include "AppResource.h"
 
 IDI_HARDWARE_CONTROL ICON "branding/HardwareControl.ico"
+
+#ifdef HONOR_WITH_VERSION
+#include "../installer/Version.rc"
+#endif

@@ -6,13 +6,45 @@ on:
 permissions:
   contents: read
 jobs:
-  native-build:
+  installer-lifecycle:
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: 20
+    env:
+      DOTNET_ROLL_FORWARD: Major
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Build Win32
+      - name: Install pinned WiX toolset
+        shell: pwsh
+        run: |
+          $toolPath = Join-Path $env:RUNNER_TEMP honor-wix
+          dotnet tool install wix --tool-path $toolPath --version 6.0.2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $toolPath >> $env:GITHUB_PATH
+      - name: Build without vendor libraries
         shell: powershell
         run: |
-          ./desktop-prototypes/Build.ps1 -NativeOnly
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./installer/Build-Msi.ps1 -Version 0.1.0
+          ./installer/Build-Msi.ps1 -Version 0.1.1
+          ./installer/Build-Msi.ps1 -Version 0.1.1 -TestFailure
+      - name: Test per-user installation and background lifecycle
+        shell: powershell
+        run: |
+          $packages = @{
+            First = './installer/out/0.1.0/HonorHardwareControl-0.1.0.msi'
+            Second = './installer/out/0.1.1/HonorHardwareControl-0.1.1.msi'
+            BrokenUpgrade = './installer/out/0.1.1-failure/HonorHardwareControl-0.1.1-failure.msi'
+          }
+          ./installer/Test-Lifecycle.ps1 @packages
+      - name: Save Windows Installer logs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: windows-installer-logs
+          path: installer/out/lifecycle/*.log
+          if-no-files-found: ignore
+      - name: Save tested MSI
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: HonorHardwareControl-windows-x64
+          path: installer/out/0.1.1/HonorHardwareControl-0.1.1.msi
+          if-no-files-found: error

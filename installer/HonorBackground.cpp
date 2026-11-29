@@ -1,0 +1,196 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <shellapi.h>
+#include <tlhelp32.h>
+
+#include "BackgroundTask.h"
+#include "NativeDeviceState.h"
+
+#pragma comment(lib, "shell32.lib")
+
+namespace {
+using namespace background;
+constexpr UINT openSettings = WM_APP + 1;
+
+std::wstring SettingsPath() {
+    const auto path = ModulePath();
+    const auto end = path.find_last_of(L'\\');
+    return end == std::wstring::npos ? std::wstring{} : path.substr(0, end + 1) + L"HonorWin32.exe";
+}
+
+bool LocalDesktop() {
+    DWORD session{};
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &session) || session != WTSGetActiveConsoleSessionId()) return false;
+    const HDESK desktop = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    if (!desktop) return false;
+    wchar_t name[64]{};
+    const bool active = GetUserObjectInformationW(desktop, UOI_NAME, name, sizeof(name), nullptr) &&
+        CompareStringOrdinal(name, -1, L"Default", -1, TRUE) == CSTR_EQUAL;
+    CloseDesktop(desktop);
+    return active;
+}
+
+bool HonorHandlesHotkeys() {
+    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return true;
+    const Handle close(snapshot);
+    PROCESSENTRY32W process{sizeof(process)};
+    for (BOOL more = Process32FirstW(snapshot, &process); more; more = Process32NextW(snapshot, &process)) {
+        for (const auto* name : {L"PCManager.exe", L"MBAMessageCenter.exe", L"MBAProcessWatcher.exe"}) {
+            if (CompareStringOrdinal(process.szExeFile, -1, name, -1, TRUE) == CSTR_EQUAL) return true;
+        }
+    }
+    return false;
+}
+
+LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM value, LPARAM data) {
+    if (message == openSettings) {
+        if (LocalDesktop() && !HonorHandlesHotkeys()) {
+            if (const HWND existing = FindWindowW(L"HonorUiWin32", nullptr)) {
+                if (IsIconic(existing)) ShowWindow(existing, SW_RESTORE);
+                SetForegroundWindow(existing);
+            } else {
+                const auto exe = SettingsPath();
+                if (!exe.empty()) ShellExecuteW(window, L"open", exe.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
+        }
+        return 0;
+    }
+    if (message == WM_ENDSESSION && value) {
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(window, message, value, data);
+}
+
+void Listen(HWND window, HANDLE stop) {
+    const Handle stopHandle(stop);
+    if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return;
+    if (SUCCEEDED(CoEnableCallCancellation(nullptr))) {
+        ComPtr<IWbemServices> service;
+        ComPtr<IEnumWbemClassObject> events;
+        const Bstr wql(L"WQL"), query(L"SELECT InstanceName FROM OemWMIEvent WHERE Active=TRUE AND Force=650");
+        if (SUCCEEDED(devices::ConnectWmi(service)) &&
+            SUCCEEDED(service->ExecNotificationQuery(wql.value, query.value,
+                WBEM_FLAG_RETURN_IMMEDIATELY | WBEM_FLAG_FORWARD_ONLY, nullptr, events.GetAddressOf()))) {
+            while (WaitForSingleObject(stop, 0) == WAIT_TIMEOUT) {
+                ComPtr<IWbemClassObject> event;
+                ULONG received{};
+                if (FAILED(events->Next(WBEM_INFINITE, 1, event.GetAddressOf(), &received)) || received != 1) break;
+                VARIANT source{};
+                if (SUCCEEDED(event->Get(L"InstanceName", 0, &source, nullptr, nullptr)) &&
+                    source.vt == VT_BSTR && source.bstrVal &&
+                    CompareStringOrdinal(source.bstrVal, -1, L"ACPI\\PNP0C14\\HWMI_0", -1, TRUE) == CSTR_EQUAL)
+                    PostMessageW(window, openSettings, 0, 0);
+                VariantClear(&source);
+            }
+        }
+        events.Reset();
+        service.Reset();
+        CoDisableCallCancellation(nullptr);
+    }
+    CoUninitialize();
+}
+
+int Hold(HINSTANCE instance) {
+    Objects objects;
+    if (!objects.Valid()) return 2;
+    const Handle owner(CreateMutexW(objects.Security(), FALSE, objects.Name(ownerName).c_str()));
+    if (!owner.value) return 2;
+    const auto ownership = WaitForSingleObject(owner.value, 0);
+    if (ownership == WAIT_TIMEOUT) return 0;
+    if (ownership != WAIT_OBJECT_0 && ownership != WAIT_ABANDONED) return 2;
+    const Handle stop(CreateEventW(objects.Security(), TRUE, FALSE, objects.Name(stopName).c_str()));
+    const Handle ready(CreateEventW(objects.Security(), TRUE, FALSE, objects.Name(readyName).c_str()));
+    if (!stop.value || !ready.value || !ResetEvent(stop.value) || !ResetEvent(ready.value)) return 3;
+    WNDCLASSW type{};
+    type.hInstance = instance;
+    type.lpfnWndProc = Procedure;
+    type.lpszClassName = L"HonorHardwareControlBackground";
+    if (!RegisterClassW(&type)) return 4;
+    const HWND window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, type.lpszClassName, nullptr,
+                                       WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, instance, nullptr);
+    if (!window) return 4;
+    std::thread listener;
+    if (devices::IsCharacterizedHonor()) {
+        HANDLE copy{};
+        const HANDLE self = GetCurrentProcess();
+        if (!DuplicateHandle(self, stop.value, self, &copy, 0, FALSE, DUPLICATE_SAME_ACCESS)) return 5;
+        try {
+            listener = std::thread(Listen, window, copy);
+        } catch (const std::system_error&) {
+            CloseHandle(copy);
+            return 5;
+        }
+    }
+    const bool announced = SetEvent(ready.value) != FALSE;
+    bool running = announced;
+    DWORD wait = WAIT_OBJECT_0;
+    while (running) {
+        wait = MsgWaitForMultipleObjects(1, &stop.value, FALSE, INFINITE, QS_ALLINPUT);
+        if (wait != WAIT_OBJECT_0 + 1) break;
+        MSG message{};
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+            if (message.message == WM_QUIT) { running = false; break; }
+            DispatchMessageW(&message);
+        }
+    }
+    ResetEvent(ready.value);
+    SetEvent(stop.value);
+    if (listener.joinable()) {
+        const HANDLE thread = listener.native_handle();
+        for (int attempt = 0; attempt < 10; ++attempt) {
+            CoCancelCall(GetThreadId(thread), 0);
+            if (WaitForSingleObject(thread, 20) == WAIT_OBJECT_0) { listener.join(); break; }
+        }
+        if (listener.joinable()) listener.detach();
+    }
+    DestroyWindow(window);
+    ReleaseMutex(owner.value);
+    return announced && wait != WAIT_FAILED ? 0 : 6;
+}
+
+HRESULT Configure(bool enabled) {
+    const std::wstring executable = ModulePath();
+    if (executable.empty()) return E_FAIL;
+    Task scheduler;
+    HRESULT hr = scheduler.Open();
+    if (FAILED(hr)) return hr;
+    TaskState state{};
+    ComPtr<IRegisteredTask> task;
+    hr = scheduler.Inspect(executable, state, task);
+    if (FAILED(hr)) return hr;
+    if (enabled) {
+        hr = scheduler.Register(executable, true, task);
+        if (SUCCEEDED(hr) && !Ready()) hr = Task::Run(*task.Get());
+        return hr;
+    }
+    if (task) hr = task->put_Enabled(VARIANT_FALSE);
+    if (SUCCEEDED(hr)) hr = StopHost() ? scheduler.Remove() : E_FAIL;
+    if (FAILED(hr) && task && state != TaskState::disabled) task->put_Enabled(VARIANT_TRUE);
+    return hr;
+}
+}
+
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command, int) {
+    const std::wstring_view mode(command);
+    if (mode == L"--status") return background::Ready() ? 0 : 1;
+    if (mode == L"--stop") return background::StopHost() ? 0 : 1;
+    const auto com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(com)) return 2;
+    int result = 2;
+    if (mode == L"--run") result = Hold(instance);
+    else if (mode == L"--enable" || mode == L"--disable" || mode == L"--enable --quiet" || mode == L"--disable --quiet") {
+        const bool enabled = mode.substr(0, 8) == L"--enable";
+        const HRESULT hr = Configure(enabled);
+        if (mode.find(L"--quiet") == std::wstring_view::npos) {
+            const auto* message = FAILED(hr) ? L"Windows could not complete the background task change." :
+                enabled ? L"Background hotkeys are enabled at sign-in." : L"Background hotkeys have been disabled.";
+            MessageBoxW(nullptr, message, L"HONOR Hardware Control", MB_OK | (FAILED(hr) ? MB_ICONERROR : MB_ICONINFORMATION));
+        }
+        result = SUCCEEDED(hr) ? 0 : 3;
+    }
+    CoUninitialize();
+    return result;
+}

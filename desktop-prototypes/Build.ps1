@@ -1,10 +1,15 @@
 #requires -Version 5.1
 [CmdletBinding()]
-param([switch]$NativeOnly)
+param(
+    [switch]$NativeOnly,
+    [switch]$NoVendorAudio,
+    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$ProductVersion,
+    [string]$OutputRoot
+)
 
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
-$out = Join-Path $root 'out'
+$out = if ($OutputRoot) { $OutputRoot } else { Join-Path $root 'out' }
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 $studio = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if (-not $studio) { throw 'Install the Visual Studio Desktop development with C++ workload.' }
@@ -18,11 +23,20 @@ $nativeOut = Join-Path $out 'Win32'
 $nativeSource = Join-Path $root 'Win32.cpp'
 $nativeResource = Join-Path $root 'Win32.rc'
 $batch = Join-Path $nativeOut 'build-native.cmd'
+$versionOptions = ''
+if ($ProductVersion) {
+    $versionHeader = Join-Path $nativeOut 'HonorVersion.h'
+    @(
+        '#define HONOR_VERSION ' + $ProductVersion.Replace('.', ',') + ',0'
+        '#define HONOR_VERSION_TEXT "' + $ProductVersion + '"'
+    ) | Set-Content -LiteralPath $versionHeader -Encoding Ascii
+    $versionOptions = '/d HONOR_WITH_VERSION /i "' + $nativeOut + '"'
+}
 @"
 @echo off
 call "$vcvars" >nul
 if errorlevel 1 exit /b 1
-rc.exe /nologo /i "$root" /fo Win32.res "$nativeResource"
+rc.exe /nologo /i "$root" $versionOptions /fo Win32.res "$nativeResource"
 if errorlevel 1 exit /b 1
 cl.exe /nologo /std:c++17 /utf-8 /O2 /DNDEBUG /EHsc /MT "$nativeSource" Win32.res /Fo:Win32.obj /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib comctl32.lib shell32.lib /DELAYLOAD:mf.dll /DELAYLOAD:mfplat.dll /DELAYLOAD:mfreadwrite.dll /OUT:HonorWin32.exe
 if errorlevel 1 exit /b 1
@@ -40,21 +54,23 @@ try {
     }
 }
 
-$audioSource = Split-Path -Parent $root
-$audioOut = Join-Path $nativeOut 'audio'
-[void][IO.Directory]::CreateDirectory($audioOut)
-foreach ($name in 'SpatialForManagerApi.dll', 'AwinicAPOUser.dll', 'SenaryInterface.dll') {
-    $library = Join-Path $audioSource $name
-    if (Test-Path -LiteralPath $library -PathType Leaf) {
-        Copy-Item -LiteralPath $library -Destination (Join-Path $audioOut $name) -Force
+if (!$NoVendorAudio) {
+    $audioSource = Split-Path -Parent $root
+    $audioOut = Join-Path $nativeOut 'audio'
+    [void][IO.Directory]::CreateDirectory($audioOut)
+    foreach ($name in 'SpatialForManagerApi.dll', 'AwinicAPOUser.dll', 'SenaryInterface.dll') {
+        $library = Join-Path $audioSource $name
+        if (Test-Path -LiteralPath $library -PathType Leaf) {
+            Copy-Item -LiteralPath $library -Destination (Join-Path $audioOut $name) -Force
+        }
     }
-}
-$honor = Join-Path $env:ProgramFiles 'HONOR\PCManager'
-foreach ($name in 'DTSApo4xWinRTComponent.dll', 'msvcp140_app.dll', 'vccorlib140_app.dll',
-                  'vcruntime140_1_app.dll', 'vcruntime140_app.dll') {
-    $library = Join-Path $honor $name
-    if (Test-Path -LiteralPath $library -PathType Leaf) {
-        Copy-Item -LiteralPath $library -Destination (Join-Path $audioOut $name) -Force
+    $honor = Join-Path $env:ProgramFiles 'HONOR\PCManager'
+    foreach ($name in 'DTSApo4xWinRTComponent.dll', 'msvcp140_app.dll', 'vccorlib140_app.dll',
+                      'vcruntime140_1_app.dll', 'vcruntime140_app.dll') {
+        $library = Join-Path $honor $name
+        if (Test-Path -LiteralPath $library -PathType Leaf) {
+            Copy-Item -LiteralPath $library -Destination (Join-Path $audioOut $name) -Force
+        }
     }
 }
 

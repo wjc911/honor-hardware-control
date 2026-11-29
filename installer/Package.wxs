@@ -1,0 +1,72 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="HONOR Hardware Control" Manufacturer="HONOR Hardware Control Project"
+           Version="$(var.Version)" Scope="perUser" UpgradeCode="17D617FB-4E1C-40B9-98CE-8CBB49F80751">
+    <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
+    <Icon Id="HardwareControlIcon" SourceFile="$(var.AppIcon)" />
+    <Property Id="ARPPRODUCTICON" Value="HardwareControlIcon" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="APPFOLDER" Name="HonorHardwareControl">
+          <Component Id="SettingsExecutable" Guid="9266C809-024F-4CDF-BE47-75B94B36A017">
+            <File Id="SettingsFile" Source="$(var.NativeExe)" />
+            <RemoveFolder Id="CleanAppFolder" On="uninstall" />
+            <RegistryValue Root="HKCU" Key="Software\HonorHardwareControl\Installer" Name="Settings"
+                           Type="integer" Value="1" KeyPath="yes" />
+          </Component>
+          <Component Id="BackgroundExecutable" Guid="8C0D0818-9076-45B0-A0F9-AB798BCBAC2D">
+            <File Id="BackgroundFile" Source="$(var.BackgroundExe)" />
+            <RegistryValue Root="HKCU" Key="Software\HonorHardwareControl\Installer" Name="Background"
+                           Type="integer" Value="1" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="MenuFolder" Name="HONOR Hardware Control">
+        <Component Id="Menu" Guid="E074E9DB-C6ED-4591-A7A3-A46828B14558">
+          <Shortcut Id="SettingsMenu" Name="HONOR Hardware Control" Target="[#SettingsFile]"
+                    WorkingDirectory="APPFOLDER" Icon="HardwareControlIcon" />
+          <Shortcut Id="EnableMenu" Name="Enable HONOR hotkeys at sign-in" Target="[#BackgroundFile]"
+                    Arguments="--enable" WorkingDirectory="APPFOLDER" />
+          <Shortcut Id="DisableMenu" Name="Disable HONOR background hotkeys" Target="[#BackgroundFile]"
+                    Arguments="--disable" WorkingDirectory="APPFOLDER" />
+          <RemoveFolder Id="CleanMenu" On="uninstall" />
+          <RegistryValue Root="HKCU" Key="Software\HonorHardwareControl\Installer" Name="Shortcuts"
+                         Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="HONOR Hardware Control" Level="1">
+      <ComponentRef Id="SettingsExecutable" />
+      <ComponentRef Id="BackgroundExecutable" />
+      <ComponentRef Id="Menu" />
+    </Feature>
+
+    <Binary Id="Maintenance" SourceFile="$(var.ActionsDll)" />
+    <CustomAction Id="InspectBackground" BinaryRef="Maintenance" DllEntry="InspectBackground" />
+    <CustomAction Id="RestoreBackground" BinaryRef="Maintenance" DllEntry="RestoreBackground" Execute="rollback" />
+    <CustomAction Id="StopBackground" BinaryRef="Maintenance" DllEntry="StopBackground" Execute="deferred" />
+    <CustomAction Id="ApplyBackground" BinaryRef="Maintenance" DllEntry="ApplyBackground" Execute="deferred" />
+    <CustomAction Id="ResumeBackground" BinaryRef="Maintenance" DllEntry="ResumeBackground" Execute="commit" Return="ignore" />
+    <?if $(var.TestFailure) = yes ?>
+    <CustomAction Id="RejectTestUpgrade" BinaryRef="Maintenance" DllEntry="RejectTestUpgrade" Execute="deferred" />
+    <?endif?>
+    <InstallExecuteSequence>
+      <Custom Action="InspectBackground" Before="InstallInitialize" Condition="NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="RestoreBackground" Before="StopBackground" Condition="NOT UPGRADINGPRODUCTCODE AND (Installed OR WIX_UPGRADE_DETECTED)" />
+      <Custom Action="StopBackground" Before="RemoveFiles" Condition="NOT UPGRADINGPRODUCTCODE AND (Installed OR WIX_UPGRADE_DETECTED)" />
+      <Custom Action="ApplyBackground" After="InstallFiles" Condition="NOT UPGRADINGPRODUCTCODE AND NOT (REMOVE = &quot;ALL&quot;) AND (Installed OR WIX_UPGRADE_DETECTED)" />
+      <?if $(var.TestFailure) = yes ?>
+      <Custom Action="RejectTestUpgrade" After="ApplyBackground" Condition="WIX_UPGRADE_DETECTED" />
+      <Custom Action="ResumeBackground" After="RejectTestUpgrade" Condition="NOT UPGRADINGPRODUCTCODE AND NOT (REMOVE = &quot;ALL&quot;) AND (Installed OR WIX_UPGRADE_DETECTED)" />
+      <?else?>
+      <Custom Action="ResumeBackground" After="ApplyBackground" Condition="NOT UPGRADINGPRODUCTCODE AND NOT (REMOVE = &quot;ALL&quot;) AND (Installed OR WIX_UPGRADE_DETECTED)" />
+      <?endif?>
+    </InstallExecuteSequence>
+  </Package>
+</Wix>

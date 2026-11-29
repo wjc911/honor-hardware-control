@@ -1,0 +1,27 @@
+#include <windows.h>
+#include "HonorVersion.h"
+#ifndef HONOR_VERSION
+#define HONOR_VERSION 0,1,0,0
+#endif
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION HONOR_VERSION
+PRODUCTVERSION HONOR_VERSION
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "HONOR Hardware Control"
+            VALUE "FileVersion", HONOR_VERSION_TEXT
+            VALUE "ProductName", "HONOR Hardware Control"
+            VALUE "ProductVersion", HONOR_VERSION_TEXT
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

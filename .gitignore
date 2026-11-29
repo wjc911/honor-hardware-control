@@ -23,3 +23,4 @@
 /desktop-prototypes/branding/*
 !/desktop-prototypes/branding/HardwareControl.ico
 !/installer/
+/installer/out/
