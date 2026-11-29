@@ -23,16 +23,16 @@ jobs:
       - name: Build without vendor libraries
         shell: powershell
         run: |
-          ./installer/Build-Msi.ps1 -Version 0.1.5
           ./installer/Build-Msi.ps1 -Version 0.1.6
-          ./installer/Build-Msi.ps1 -Version 0.1.6 -TestFailure
+          ./installer/Build-Msi.ps1 -Version 0.1.7
+          ./installer/Build-Msi.ps1 -Version 0.1.7 -TestFailure
       - name: Test machine installation, background, and settings activation
         shell: powershell
         run: |
           $packages = @{
-            First = './installer/out/0.1.5/HonorHardwareControl-0.1.5.msi'
-            Second = './installer/out/0.1.6/HonorHardwareControl-0.1.6.msi'
-            BrokenUpgrade = './installer/out/0.1.6-failure/HonorHardwareControl-0.1.6-failure.msi'
+            First = './installer/out/0.1.6/HonorHardwareControl-0.1.6.msi'
+            Second = './installer/out/0.1.7/HonorHardwareControl-0.1.7.msi'
+            BrokenUpgrade = './installer/out/0.1.7-failure/HonorHardwareControl-0.1.7-failure.msi'
           }
           ./installer/Test-Lifecycle.ps1 @packages
       - name: Save Windows Installer logs
@@ -46,5 +46,5 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: HonorHardwareControl-windows-x64
-          path: installer/out/0.1.5/HonorHardwareControl-0.1.5.msi
+          path: installer/out/0.1.6/HonorHardwareControl-0.1.6.msi
           if-no-files-found: error

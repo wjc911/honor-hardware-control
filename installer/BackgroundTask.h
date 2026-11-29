@@ -24,6 +24,7 @@ inline constexpr wchar_t migrateName[] = L"RemoveLegacyInstallation";
 inline constexpr wchar_t legacySettingsComponent[] = L"{9266C809-024F-4CDF-BE47-75B94B36A017}";
 inline constexpr wchar_t settingsArgument[] = L"--installed-settings";
 inline constexpr wchar_t settingsWindowClass[] = L"HonorHardwareControlSettings";
+inline constexpr UINT activateSettingsMessage = WM_APP + 0x318;
 
 struct Handle {
     HANDLE value{};
@@ -255,12 +256,10 @@ private:
 inline bool ActivateSettingsWindow() {
     const HWND window = FindWindowW(settingsWindowClass, nullptr);
     if (!window) return false;
-    if (IsIconic(window)) ShowWindowAsync(window, SW_RESTORE);
-    if (!SetForegroundWindow(window)) {
-        FLASHWINFO flash{sizeof(flash), window, FLASHW_TRAY, 2, 0};
-        FlashWindowEx(&flash);
-    }
-    return true;
+    DWORD process{};
+    GetWindowThreadProcessId(window, &process);
+    if (process) AllowSetForegroundWindow(process);
+    return PostMessageW(window, activateSettingsMessage, 0, 0) != FALSE;
 }
 
 inline HRESULT OpenSettings(const std::wstring& executable) {

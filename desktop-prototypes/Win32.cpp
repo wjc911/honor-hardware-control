@@ -2593,6 +2593,18 @@ void UpdateWindowIcons(HWND handle, UINT dpi) {
 }
 
 LRESULT CALLBACK Procedure(HWND handle, UINT message, WPARAM wParam, LPARAM lParam) {
+#ifdef HONOR_INSTALLED_EDITION
+    if (message == background::activateSettingsMessage) {
+        if (IsIconic(handle)) ShowWindow(handle, SW_RESTORE);
+        const HWND popup = GetLastActivePopup(handle);
+        const HWND target = popup && IsWindowVisible(popup) ? popup : handle;
+        if (!SetForegroundWindow(target)) {
+            FLASHWINFO flash{sizeof(flash), target, FLASHW_TRAY, 2, 0};
+            FlashWindowEx(&flash);
+        }
+        return 0;
+    }
+#endif
     if (message >= 0xC000) {
         if (message == UiLanguageChangedMessage()) {
             RefreshLanguage();
@@ -2895,6 +2907,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         mainWindowClass, tr(L"HONOR 硬件控制"), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, Px(940), Px(685), nullptr, nullptr, instance, nullptr);
     if (!window) return 4;
+#ifdef HONOR_INSTALLED_EDITION
+    // Activation carries no data and only changes the visibility of this existing window.
+    ChangeWindowMessageFilterEx(window, background::activateSettingsMessage, MSGFLT_ALLOW, nullptr);
+#endif
     if (readyEvent) SetPropW(window, L"HonorUi.Locale", reinterpret_cast<HANDLE>(uiLanguage+1));
     const int windowDpi = static_cast<int>(GetDpiForWindow(window));
     UpdateWindowIcons(window, windowDpi > 0 ? windowDpi : GetDpiForSystem());

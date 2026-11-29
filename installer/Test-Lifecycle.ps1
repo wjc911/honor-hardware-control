@@ -52,6 +52,10 @@ public static class HonorInstallerProduct {
     private static extern bool GetTokenInformation(IntPtr token, int type, out int elevated, int length, out int size);
     [DllImport("kernel32.dll")]
     private static extern bool CloseHandle(IntPtr handle);
+    [DllImport("user32.dll")]
+    public static extern bool ShowWindowAsync(IntPtr window, int command);
+    [DllImport("user32.dll")]
+    public static extern bool IsIconic(IntPtr window);
 
     public static bool Elevated(IntPtr process) {
         IntPtr token;
@@ -128,6 +132,15 @@ function Background-Code([string]$Arguments) {
     $process.ExitCode
 }
 
+function Wait-WindowMinimized([IntPtr]$Window, [bool]$Minimized) {
+    $deadline = (Get-Date).AddSeconds(6)
+    do {
+        if ([HonorInstallerProduct]::IsIconic($Window) -eq $Minimized) { return }
+        Start-Sleep -Milliseconds 120
+    } while ((Get-Date) -lt $deadline)
+    throw "Settings window minimized state did not become $Minimized"
+}
+
 function Test-SettingsLaunch {
     $task = Get-OwnSettingsTask
     Assert ($task.Principal.RunLevel -eq 'Highest' -and $task.Principal.LogonType -eq 'Interactive') 'Wrong settings task credentials'
@@ -153,6 +166,9 @@ function Test-SettingsLaunch {
         } while ((Get-Date) -lt $deadline)
         Assert ($null -ne $process -and @($process).Count -eq 1) 'Installed settings window did not initialize'
         Assert ([HonorInstallerProduct]::Elevated($process.Handle)) 'The scheduled settings window is missing its administrator token'
+        $window = $process.MainWindowHandle
+        Assert ([HonorInstallerProduct]::ShowWindowAsync($window, 6)) 'Could not minimize the settings window'
+        Wait-WindowMinimized $window $true
 
         foreach ($repeat in 1..4) {
             Assert ((Background-Code '--open --quiet') -eq 0) 'Repeated settings activation failed'
@@ -160,7 +176,8 @@ function Test-SettingsLaunch {
         $duplicate = Start-Process -FilePath $front -WindowStyle Hidden -PassThru
         Assert ($duplicate.WaitForExit(5000) -and $duplicate.ExitCode -eq 0) 'Concurrent direct opening did not return to the existing UI'
         $instances = @(Get-Process -Name HonorWin32)
-        Assert ($instances.Count -eq 1 -and $instances[0].Id -eq $process.Id) 'Repeated launches created another UI instance'
+        Wait-WindowMinimized $window $false
+        Assert ($instances.Count -eq 1 -and $instances[0].Id -eq $process.Id -and $instances[0].MainWindowHandle -eq $window) 'Repeated launches created another UI instance'
         Write-Host 'Elevated launch through the installed task and single-instance activation passed'
     } finally {
         if ($process -and !$process.HasExited -and !($process.CloseMainWindow() -and $process.WaitForExit(6000))) {
