@@ -16,6 +16,7 @@ $front = Join-Path $installRoot 'HonorWin32.exe'
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $taskName = "HonorHardwareControl.Tray-$sid"
 $settingsTaskName = "HonorHardwareControl.Settings-$sid"
+$ledTaskName = "HonorHardwareControl.MicLed-$sid"
 $prefs = 'HKCU:\Software\HonorHardwareControl'
 
 $shortcutFolder = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'HONOR Hardware Control'
@@ -222,9 +223,18 @@ function Get-OwnSettingsTask {
     Get-ScheduledTask -TaskName $settingsTaskName -ErrorAction SilentlyContinue
 }
 
+function Get-OwnLedTask {
+    Get-ScheduledTask -TaskName $ledTaskName -ErrorAction SilentlyContinue
+}
+
 function Assert-Installed([string]$Product, [string]$Version) {
     Assert (Test-Path -LiteralPath $front -PathType Leaf) 'Settings executable missing'
     Assert (Test-Path -LiteralPath $background -PathType Leaf) 'Background executable missing'
+    $led = Get-OwnLedTask
+    Assert ($led.Principal.RunLevel -eq 'Highest' -and $led.Principal.LogonType -eq 'Interactive') 'Wrong LED task credentials'
+    Assert (!$led.Triggers -and $led.Actions.Count -eq 1 -and $led.Actions.Execute -eq $front -and
+        $led.Actions.Arguments -eq '--sync-mic-led') 'The elevated LED task must use a fixed on-demand action'
+    Assert ($led.Settings.MultipleInstances -eq 'Queue' -and $led.Settings.ExecutionTimeLimit -eq 'PT15S') 'Wrong LED task lifetime'
     Assert ((InstalledVersion $Product) -eq $Version) "Machine product registration does not show version $Version"
     Assert ((Get-Item -LiteralPath $front).VersionInfo.FileVersion -eq $Version) 'Settings file version mismatch'
     Assert ((Get-Item -LiteralPath $background).VersionInfo.FileVersion -eq $Version) 'Background file version mismatch'
@@ -244,13 +254,13 @@ $firstProduct = PackageValue $First 'ProductCode'
 $secondProduct = PackageValue $Second 'ProductCode'
 $firstVersion = PackageValue $First 'ProductVersion'
 $secondVersion = PackageValue $Second 'ProductVersion'
-Assert (!(Test-Path -LiteralPath $installRoot) -and !(Get-OwnTask) -and !(Get-OwnSettingsTask) -and !(Test-Path -LiteralPath $prefs)) 'Use a clean Windows profile for this test.'
+Assert (!(Test-Path -LiteralPath $installRoot) -and !(Get-OwnTask) -and !(Get-OwnSettingsTask) -and !(Get-OwnLedTask) -and !(Test-Path -LiteralPath $prefs)) 'Use a clean Windows profile for this test.'
 
 try {
     Invoke-Msi '/i' $BrokenUpgrade 'install-rollback' 1603
     $failureLog = Get-Content -LiteralPath (Join-Path $logPath 'install-rollback.log') -Raw
     Assert ($failureLog -match 'Intentional installation failure for rollback testing') 'Install did not reach the rollback test action'
-    Assert (!(Get-OwnTask) -and !(Get-OwnSettingsTask)) 'Failed install left scheduled tasks'
+    Assert (!(Get-OwnTask) -and !(Get-OwnSettingsTask) -and !(Get-OwnLedTask)) 'Failed install left scheduled tasks'
     Assert (!(Get-Process -Name HonorBackground -ErrorAction SilentlyContinue)) 'Failed install left a running process'
     Assert (!(Test-Path -LiteralPath $front) -and !(Test-Path -LiteralPath $background)) 'Failed install left program files'
 
@@ -279,7 +289,7 @@ try {
     Assert-Installed $firstProduct $firstVersion
     Assert ((Get-FileHash -LiteralPath $front).Hash -eq $oldHash) 'Old program was not restored'
     Wait-Ready $true
-    Assert ((Get-OwnTask).Settings.Enabled -and (Get-OwnSettingsTask).Settings.Enabled) 'Rollback left scheduled tasks disabled'
+    Assert ((Get-OwnTask).Settings.Enabled -and (Get-OwnSettingsTask).Settings.Enabled -and (Get-OwnLedTask).Settings.Enabled) 'Rollback left scheduled tasks disabled'
 
     Invoke-Msi '/i' $Second 'upgrade'
     Assert-Installed $secondProduct $secondVersion
@@ -298,7 +308,7 @@ try {
 
     Invoke-Msi '/x' $secondProduct 'uninstall'
     Assert (!(InstalledVersion $secondProduct)) 'Uninstall left a product registration'
-    Assert (!(Get-OwnTask) -and !(Get-OwnSettingsTask)) 'Uninstall left scheduled tasks'
+    Assert (!(Get-OwnTask) -and !(Get-OwnSettingsTask) -and !(Get-OwnLedTask)) 'Uninstall left scheduled tasks'
     Assert (!(Get-Process -Name HonorBackground -ErrorAction SilentlyContinue)) 'Uninstall left a running process'
     Assert (!(Test-Path -LiteralPath $front) -and !(Test-Path -LiteralPath $background)) 'Uninstall left program files'
     Assert (!(Test-Path -LiteralPath $shortcutFolder)) 'Uninstall left Start menu shortcuts'

@@ -37,7 +37,7 @@ call "$vcvars" >nul
 if errorlevel 1 exit /b 1
 rc /nologo /d HONOR_WITH_VERSION /i "$nativeSource" /i "$stage" /fo Background.res "$nativeSource\Win32.rc"
 if errorlevel 1 exit /b 1
-cl /nologo /std:c++17 /utf-8 /O2 /DNDEBUG /DUNICODE /D_UNICODE /EHsc /MT /I"$nativeSource" "$PSScriptRoot\HonorBackground.cpp" Background.res /Fo:HonorBackground.obj /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED user32.lib /OUT:HonorBackground.exe
+cl /nologo /std:c++17 /utf-8 /O2 /DNDEBUG /DUNICODE /D_UNICODE /EHsc /MT /I"$nativeSource" "$PSScriptRoot\HonorBackground.cpp" Background.res /Fo:HonorBackground.obj /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED user32.lib gdi32.lib /OUT:HonorBackground.exe
 if errorlevel 1 exit /b 1
 cl /nologo /std:c++17 /utf-8 /O2 /DNDEBUG /DUNICODE /D_UNICODE /EHsc /MT /LD $testDefine "$PSScriptRoot\InstallerActions.cpp" /Fo:InstallerActions.obj /link /OUT:InstallerActions.dll
 exit /b %errorlevel%

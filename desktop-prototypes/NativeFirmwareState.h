@@ -231,6 +231,11 @@ public:
         return 0;
     }
 
+    bool WriteMicMuteLed(bool muted) {
+        // SMLS on MRB/C233 reads the LED level from the third byte of the WMI request.
+        return Write(0x0B04 | (static_cast<DWORD>(muted) << 16));
+    }
+
     bool WriteControl(std::wstring_view key, std::wstring_view value) {
         const auto command = WriteRequest(key, value);
         if (!command) return false;

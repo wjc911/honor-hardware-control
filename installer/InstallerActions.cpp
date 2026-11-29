@@ -142,17 +142,24 @@ HRESULT StartBackgroundHost(IRegisteredTask& task, const std::wstring& sid) {
     return S_OK;
 }
 
+HRESULT RestoreTask(Task& definition, const std::wstring& executable, TaskState previous, ComPtr<IRegisteredTask>& task) {
+    if (previous == TaskState::absent) return task ? definition.Remove() : S_OK;
+    const bool enabled = previous != TaskState::disabled;
+    return task ? task->put_Enabled(enabled ? VARIANT_TRUE : VARIANT_FALSE) : definition.Register(executable, enabled, task);
+}
+
 enum class Stage { stop, apply, restore, stopNew, start, migrate };
 
 UINT ChangeBackground(MSIHANDLE install, Stage stage) {
     const auto data = Property(install, L"CustomActionData");
-    const size_t separator = data.find(L'|', 3);
+    const size_t separator = data.find(L'|', 4);
     if (separator == std::wstring::npos) return Fail(install, L"Missing maintenance parameters", E_INVALIDARG);
     const auto previous = static_cast<TaskState>(data[0]);
     const auto previousSettings = static_cast<TaskState>(data[1]);
-    const bool remove = data[2] == L'X';
-    const bool enable = previous == TaskState::absent ? data[2] == L'A' : previous != TaskState::disabled;
-    const std::wstring sid = data.substr(3, separator - 3);
+    const auto previousLed = static_cast<TaskState>(data[2]);
+    const bool remove = data[3] == L'X';
+    const bool enable = previous == TaskState::absent ? data[3] == L'A' : previous != TaskState::disabled;
+    const std::wstring sid = data.substr(4, separator - 4);
     const std::wstring directory = data.substr(separator + 1);
     if (!ExpectedDirectory(directory)) return Fail(install, L"Unexpected installation directory", E_ACCESSDENIED);
     const auto executable = directory + L"\\HonorBackground.exe";
@@ -180,24 +187,28 @@ UINT ChangeBackground(MSIHANDLE install, Stage stage) {
         }
         return ERROR_SUCCESS;
     }
-    Task settings;
+    Task settings, led;
     if (SUCCEEDED(hr)) hr = scheduler.Open(TaskKind::tray, sid);
     if (SUCCEEDED(hr)) hr = settings.Open(TaskKind::settings, sid);
-    ComPtr<IRegisteredTask> task, settingsTask;
-    TaskState current{}, currentSettings{};
+    if (SUCCEEDED(hr)) hr = led.Open(TaskKind::micLed, sid);
+    ComPtr<IRegisteredTask> task, settingsTask, ledTask;
+    TaskState current{}, currentSettings{}, currentLed{};
     if (SUCCEEDED(hr)) hr = scheduler.Inspect(executable, current, task);
     if (SUCCEEDED(hr)) hr = settings.Inspect(settingsExecutable, currentSettings, settingsTask);
+    if (SUCCEEDED(hr)) hr = led.Inspect(settingsExecutable, currentLed, ledTask);
     if (FAILED(hr)) return Fail(install, L"Could not query the application tasks", hr);
 
     switch (stage) {
     case Stage::stop:
         if (settingsTask) hr = settingsTask->put_Enabled(VARIANT_FALSE);
+        if (SUCCEEDED(hr) && ledTask) hr = ledTask->put_Enabled(VARIANT_FALSE);
         if (FAILED(hr)) break;
         if (ExecutableInUse(settingsExecutable))
             return Fail(install, L"Close Hardware Control and stop active display or fan controls before maintenance", E_ACCESSDENIED);
         hr = StopBackgroundHost(task.Get(), executable, sid);
         if (SUCCEEDED(hr) && remove && task) hr = scheduler.Remove();
         if (SUCCEEDED(hr) && remove && settingsTask) hr = settings.Remove();
+        if (SUCCEEDED(hr) && remove && ledTask) hr = led.Remove();
         break;
     case Stage::apply:
         if (!ProtectedPath(directory))
@@ -205,29 +216,20 @@ UINT ChangeBackground(MSIHANDLE install, Stage stage) {
         if (!ProtectedPath(settingsExecutable))
             return Fail(install, L"The settings executable is not protected", E_ACCESSDENIED);
         hr = settings.Register(settingsExecutable, true, settingsTask);
-        if (FAILED(hr)) return Fail(install, L"Could not register the administrator settings task", hr);
+        if (SUCCEEDED(hr)) hr = led.Register(settingsExecutable, true, ledTask);
+        if (FAILED(hr)) return Fail(install, L"Could not register the administrator hardware tasks", hr);
         if (task) hr = task->put_Enabled(enable ? VARIANT_TRUE : VARIANT_FALSE);
         else if (enable || previous == TaskState::disabled) hr = scheduler.Register(executable, enable, task);
         break;
     case Stage::restore:
-        if (previousSettings == TaskState::absent) {
-            if (settingsTask) hr = settings.Remove();
-        } else if (settingsTask) {
-            hr = settingsTask->put_Enabled(previousSettings == TaskState::disabled ? VARIANT_FALSE : VARIANT_TRUE);
-        } else {
-            hr = settings.Register(settingsExecutable, previousSettings != TaskState::disabled, settingsTask);
-        }
-        if (FAILED(hr)) break;
-        if (previous == TaskState::absent) {
-            if (task) hr = scheduler.Remove();
-        } else {
-            if (!task) hr = scheduler.Register(executable, previous != TaskState::disabled, task);
-            else hr = task->put_Enabled(previous != TaskState::disabled ? VARIANT_TRUE : VARIANT_FALSE);
-            if (SUCCEEDED(hr) && previous == TaskState::running && !Ready(sid)) hr = Task::Run(*task.Get());
-        }
+        hr = RestoreTask(settings, settingsExecutable, previousSettings, settingsTask);
+        if (SUCCEEDED(hr)) hr = RestoreTask(led, settingsExecutable, previousLed, ledTask);
+        if (SUCCEEDED(hr)) hr = RestoreTask(scheduler, executable, previous, task);
+        if (SUCCEEDED(hr) && previous == TaskState::running && !Ready(sid)) hr = Task::Run(*task.Get());
         break;
     case Stage::stopNew:
         if (settingsTask) hr = settingsTask->put_Enabled(VARIANT_FALSE);
+        if (SUCCEEDED(hr) && ledTask) hr = ledTask->put_Enabled(VARIANT_FALSE);
         if (SUCCEEDED(hr)) hr = StopBackgroundHost(task.Get(), executable, sid);
         break;
     case Stage::start:
@@ -255,17 +257,19 @@ extern "C" __declspec(dllexport) UINT __stdcall InspectBackground(MSIHANDLE inst
     if (MsiSetPropertyW(install, L"InstallerTaskOwner", sid.c_str()) != ERROR_SUCCESS)
         return Fail(install, L"Could not identify the installing user", E_FAIL);
     const ComApartment com;
-    Task scheduler, settings;
+    Task scheduler, settings, led;
     HRESULT hr = com.result;
     if (SUCCEEDED(hr)) hr = scheduler.Open(TaskKind::tray, sid);
     if (SUCCEEDED(hr)) hr = settings.Open(TaskKind::settings, sid);
-    TaskState state{}, settingsState{};
-    ComPtr<IRegisteredTask> registered, registeredSettings;
+    if (SUCCEEDED(hr)) hr = led.Open(TaskKind::micLed, sid);
+    TaskState state{}, settingsState{}, ledState{};
+    ComPtr<IRegisteredTask> registered, registeredSettings, registeredLed;
     if (SUCCEEDED(hr)) hr = scheduler.Inspect(directory + L"\\HonorBackground.exe", state, registered);
     if (SUCCEEDED(hr)) hr = settings.Inspect(settingsExecutable, settingsState, registeredSettings);
+    if (SUCCEEDED(hr)) hr = led.Inspect(settingsExecutable, ledState, registeredLed);
     if (FAILED(hr)) return Fail(install, L"Could not inspect the application tasks", hr);
     const bool remove = Property(install, L"REMOVE") == L"ALL";
-    const std::wstring data = std::wstring{static_cast<wchar_t>(state), static_cast<wchar_t>(settingsState),
+    const std::wstring data = std::wstring{static_cast<wchar_t>(state), static_cast<wchar_t>(settingsState), static_cast<wchar_t>(ledState),
         remove ? L'X' : previousOwner.empty() ? L'A' : L'I'} + sid + L'|' + directory;
     const wchar_t* names[]{L"StopBackground", L"ApplyBackground", L"RestoreBackground", L"StopNewBackground", L"StartBackground", L"SignalLegacyCleanup"};
     for (const auto* name : names) {

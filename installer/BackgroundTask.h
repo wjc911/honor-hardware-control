@@ -23,6 +23,7 @@ inline constexpr wchar_t readyName[] = L"Ready";
 inline constexpr wchar_t migrateName[] = L"RemoveLegacyInstallation";
 inline constexpr wchar_t legacySettingsComponent[] = L"{9266C809-024F-4CDF-BE47-75B94B36A017}";
 inline constexpr wchar_t settingsArgument[] = L"--installed-settings";
+inline constexpr wchar_t micLedArgument[] = L"--sync-mic-led";
 inline constexpr wchar_t settingsWindowClass[] = L"HonorHardwareControlSettings";
 inline constexpr UINT activateSettingsMessage = WM_APP + 0x318;
 
@@ -114,7 +115,7 @@ inline bool StopHost(const std::wstring& sid = UserSid(), bool legacy = false) {
     return false;
 }
 
-enum class TaskKind { tray, settings, legacyTray };
+enum class TaskKind { tray, settings, micLed, legacyTray };
 enum class TaskState : wchar_t { absent = L'-', disabled = L'D', enabled = L'E', running = L'R' };
 
 class Task {
@@ -125,8 +126,13 @@ public:
         PSID parsed{};
         if (!ConvertStringSidToSidW(user_.c_str(), &parsed)) return E_INVALIDARG;
         LocalFree(parsed);
-        const auto prefix = kind_ == TaskKind::settings ? L"HonorHardwareControl.Settings-" :
-            kind_ == TaskKind::legacyTray ? L"HonorHardwareControl-" : L"HonorHardwareControl.Tray-";
+        const wchar_t* prefix{};
+        switch (kind_) {
+        case TaskKind::settings: prefix = L"HonorHardwareControl.Settings-"; break;
+        case TaskKind::micLed: prefix = L"HonorHardwareControl.MicLed-"; break;
+        case TaskKind::legacyTray: prefix = L"HonorHardwareControl-"; break;
+        case TaskKind::tray: prefix = L"HonorHardwareControl.Tray-"; break;
+        }
         name_ = prefix + user_;
 
         HRESULT hr = CoCreateInstance(CLSID_TaskScheduler, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(service_.GetAddressOf()));
@@ -190,14 +196,15 @@ public:
         if (SUCCEEDED(hr)) hr = definition->get_Principal(principal.GetAddressOf());
         if (SUCCEEDED(hr)) hr = principal->put_UserId(user.value);
         if (SUCCEEDED(hr)) hr = principal->put_LogonType(TASK_LOGON_INTERACTIVE_TOKEN);
-        if (SUCCEEDED(hr)) hr = principal->put_RunLevel(kind_ == TaskKind::settings ? TASK_RUNLEVEL_HIGHEST : TASK_RUNLEVEL_LUA);
+        if (SUCCEEDED(hr)) hr = principal->put_RunLevel(Elevated() ? TASK_RUNLEVEL_HIGHEST : TASK_RUNLEVEL_LUA);
         if (SUCCEEDED(hr)) hr = definition->get_Settings(settings.GetAddressOf());
         if (SUCCEEDED(hr)) hr = settings->put_Enabled(enabled ? VARIANT_TRUE : VARIANT_FALSE);
-        if (SUCCEEDED(hr)) hr = settings->put_MultipleInstances(TASK_INSTANCES_IGNORE_NEW);
+        if (SUCCEEDED(hr)) hr = settings->put_MultipleInstances(
+            kind_ == TaskKind::micLed ? TASK_INSTANCES_QUEUE : TASK_INSTANCES_IGNORE_NEW);
         if (SUCCEEDED(hr)) hr = settings->put_DisallowStartIfOnBatteries(VARIANT_FALSE);
         if (SUCCEEDED(hr)) hr = settings->put_StopIfGoingOnBatteries(VARIANT_FALSE);
         if (SUCCEEDED(hr)) hr = settings->put_WakeToRun(VARIANT_FALSE);
-        if (SUCCEEDED(hr)) hr = settings->put_ExecutionTimeLimit(Bstr(L"PT0S").value);
+        if (SUCCEEDED(hr)) hr = settings->put_ExecutionTimeLimit(Bstr(kind_ == TaskKind::micLed ? L"PT15S" : L"PT0S").value);
         if (kind_ == TaskKind::tray) {
             if (SUCCEEDED(hr)) hr = settings->put_RestartInterval(Bstr(L"PT1M").value);
             if (SUCCEEDED(hr)) hr = settings->put_RestartCount(2);
@@ -219,8 +226,8 @@ public:
         VARIANT account{};
         account.vt = VT_BSTR;
         account.bstrVal = user.value;
-        // The settings action is fixed by administrators. The tray task can be changed by its user.
-        const auto sddl = (kind_ == TaskKind::settings
+        // Only the tray task can be changed by its user.
+        const auto sddl = (Elevated()
             ? L"O:SYG:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;"
             : L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;") + user_ + L")";
         const Bstr descriptor(sddl.c_str());
@@ -245,7 +252,13 @@ public:
     }
 
 private:
-    const wchar_t* Arguments() const { return kind_ == TaskKind::settings ? settingsArgument : L"--run"; }
+    bool Elevated() const { return kind_ == TaskKind::settings || kind_ == TaskKind::micLed; }
+
+    const wchar_t* Arguments() const {
+        if (kind_ == TaskKind::settings) return settingsArgument;
+        if (kind_ == TaskKind::micLed) return micLedArgument;
+        return L"--run";
+    }
 
     TaskKind kind_{};
     std::wstring user_, name_;

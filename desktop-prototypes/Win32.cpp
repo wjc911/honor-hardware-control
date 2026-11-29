@@ -39,6 +39,7 @@
 #include <shlobj.h>
 #include <shlguid.h>
 #include "../installer/BackgroundTask.h"
+#include "NativeHotkeyAudio.h"
 #endif
 
 #pragma comment(lib, "dwmapi.lib")
@@ -2592,16 +2593,40 @@ void UpdateWindowIcons(HWND handle, UINT dpi) {
     }
 }
 
+#ifdef HONOR_INSTALLED_EDITION
+void RevealSettings(HWND handle) {
+    if (IsIconic(handle)) ShowWindow(handle, SW_RESTORE);
+    const HWND popup = GetLastActivePopup(handle);
+    const HWND target = popup && IsWindowVisible(popup) ? popup : handle;
+    if (!SetForegroundWindow(target)) {
+        // A hardware event is not a Win32 input event. Show the window even when focus is locked.
+        constexpr UINT show = SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+        SetWindowPos(target, HWND_TOPMOST, 0, 0, 0, 0, show);
+        SetWindowPos(target, HWND_NOTOPMOST, 0, 0, 0, 0, show);
+    }
+}
+
+int SyncMicrophoneLed() {
+    if (!devices::HasAdministratorToken()) return ERROR_ELEVATION_REQUIRED;
+    if (!devices::IsCharacterizedHonor()) return ERROR_NOT_SUPPORTED;
+    const auto init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(init)) return static_cast<int>(init);
+    const bool synchronized = [] {
+        const auto volume = hotkeys::DefaultVolume(eCapture);
+        BOOL muted{};
+        devices::HonorFirmwareReader firmware;
+        return volume && SUCCEEDED(volume->GetMute(&muted)) && SUCCEEDED(firmware.Open()) &&
+               firmware.WriteMicMuteLed(muted != FALSE);
+    }();
+    CoUninitialize();
+    return synchronized ? 0 : ERROR_WRITE_FAULT;
+}
+#endif
+
 LRESULT CALLBACK Procedure(HWND handle, UINT message, WPARAM wParam, LPARAM lParam) {
 #ifdef HONOR_INSTALLED_EDITION
     if (message == background::activateSettingsMessage) {
-        if (IsIconic(handle)) ShowWindow(handle, SW_RESTORE);
-        const HWND popup = GetLastActivePopup(handle);
-        const HWND target = popup && IsWindowVisible(popup) ? popup : handle;
-        if (!SetForegroundWindow(target)) {
-            FLASHWINFO flash{sizeof(flash), target, FLASHW_TRAY, 2, 0};
-            FlashWindowEx(&flash);
-        }
+        RevealSettings(handle);
         return 0;
     }
 #endif
@@ -2817,6 +2842,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     int count = 0;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &count);
+#ifdef HONOR_INSTALLED_EDITION
+    if (argv && count == 2 && argv[1] == std::wstring_view(background::micLedArgument)) {
+        LocalFree(argv);
+        return SyncMicrophoneLed();
+    }
+#endif
     if (argv && count == 2 && argv[1] == L"--camera-capture-worker"sv) {
         LocalFree(argv);
         return devices::CameraCaptureWorker();
@@ -2925,6 +2956,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     CreateChrome();
     LayoutChrome();
     ShowWindow(window, readyEvent ? SW_SHOWNOACTIVATE : SW_SHOW);
+#ifdef HONOR_INSTALLED_EDITION
+    if (!demo) RevealSettings(window);
+#endif
     RedrawWindow(window, nullptr, nullptr, RDW_UPDATENOW | RDW_ALLCHILDREN);
     if (readyEvent) SetEvent(readyEvent);
     if (!demo) {

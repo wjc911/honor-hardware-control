@@ -7,8 +7,7 @@
 #include <tlhelp32.h>
 
 #include "AppResource.h"
-#include "BackgroundTask.h"
-#include "NativeDeviceState.h"
+#include "BackgroundInput.h"
 
 #pragma comment(lib, "shell32.lib")
 
@@ -18,6 +17,8 @@ constexpr UINT openSettings = WM_APP + 1;
 constexpr UINT trayMessage = WM_APP + 2;
 constexpr UINT trayId = 1;
 UINT taskbarCreated{};
+MicrophoneHotkey* microphone{};
+VolumeEdge* edge{};
 
 std::wstring SettingsPath() {
     const auto path = ModulePath();
@@ -92,6 +93,16 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM value, LPARAM data)
         if (LocalDesktop() && !HonorHandlesHotkeys()) OpenSettingsWindow(window);
         return 0;
     }
+    if (message == micHotkeyMessage) {
+        if (microphone && LocalDesktop() && !HonorHandlesHotkeys()) microphone->Toggle();
+        return 0;
+    }
+    if (message == micEndpointMessage && microphone) { microphone->Rebind(); return 0; }
+    if (message == micStateMessage && microphone) { microphone->SyncLed(); return 0; }
+    if (message == volumePreferenceMessage && edge) { edge->Refresh(); return 0; }
+    const bool resumed = message == WM_POWERBROADCAST && value == PBT_APMRESUMEAUTOMATIC;
+    if (resumed && microphone) microphone->Rebind();
+    if (edge && (resumed || (message == WM_DEVICECHANGE && value == DBT_DEVNODES_CHANGED))) edge->Refresh(true);
     if (message == WM_CLOSE || (message == WM_ENDSESSION && value)) {
         PostQuitMessage(0);
         return 0;
@@ -105,7 +116,7 @@ void Listen(HWND window, HANDLE stop) {
     if (SUCCEEDED(CoEnableCallCancellation(nullptr))) {
         ComPtr<IWbemServices> service;
         ComPtr<IEnumWbemClassObject> events;
-        const Bstr wql(L"WQL"), query(L"SELECT InstanceName FROM OemWMIEvent WHERE Active=TRUE AND Force=650");
+        const Bstr wql(L"WQL"), query(L"SELECT InstanceName, Force FROM OemWMIEvent WHERE Active=TRUE AND (Force=647 OR Force=650)");
         if (SUCCEEDED(devices::ConnectWmi(service)) &&
             SUCCEEDED(CoSetProxyBlanket(service.Get(), RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, nullptr,
                                        RPC_C_AUTHN_LEVEL_PKT_PRIVACY, RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE)) &&
@@ -115,11 +126,17 @@ void Listen(HWND window, HANDLE stop) {
                 ComPtr<IWbemClassObject> event;
                 ULONG received{};
                 if (FAILED(events->Next(WBEM_INFINITE, 1, event.GetAddressOf(), &received)) || received != 1) break;
-                VARIANT source{};
+                VARIANT source{}, force{};
                 if (SUCCEEDED(event->Get(L"InstanceName", 0, &source, nullptr, nullptr)) &&
                     source.vt == VT_BSTR && source.bstrVal &&
-                    CompareStringOrdinal(source.bstrVal, -1, L"ACPI\\PNP0C14\\HWMI_0", -1, TRUE) == CSTR_EQUAL)
-                    PostMessageW(window, openSettings, 0, 0);
+                    CompareStringOrdinal(source.bstrVal, -1, L"ACPI\\PNP0C14\\HWMI_0", -1, TRUE) == CSTR_EQUAL &&
+                    SUCCEEDED(event->Get(L"Force", 0, &force, nullptr, nullptr))) {
+                    const auto code = force.vt == VT_I4 ? static_cast<DWORD>(force.lVal) :
+                        force.vt == VT_UI4 ? force.ulVal : 0;
+                    if (code == 650) PostMessageW(window, openSettings, 0, 0);
+                    if (code == 647) PostMessageW(window, micHotkeyMessage, 0, 0);
+                }
+                VariantClear(&force);
                 VariantClear(&source);
             }
         }
@@ -170,6 +187,7 @@ int Hold(HINSTANCE instance) {
     const Handle ready(CreateEventW(objects.Security(), TRUE, FALSE, objects.Name(readyName).c_str()));
     const Handle migrate(CreateEventW(objects.Security(), FALSE, FALSE, objects.Name(migrateName).c_str()));
     if (!stop.value || !ready.value || !migrate.value || !ResetEvent(stop.value) || !ResetEvent(ready.value)) return 3;
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     WNDCLASSW type{};
     type.hInstance = instance;
@@ -181,7 +199,8 @@ int Hold(HINSTANCE instance) {
     if (!window) return 4;
     RegisterApplicationRestart(L"--run", RESTART_NO_CRASH | RESTART_NO_HANG | RESTART_NO_REBOOT);
     std::thread listener;
-    if (devices::IsCharacterizedHonor()) {
+    const bool supported = devices::IsCharacterizedHonor();
+    if (supported) {
         HANDLE copy{};
         const HANDLE self = GetCurrentProcess();
         if (!DuplicateHandle(self, stop.value, self, &copy, 0, FALSE, DUPLICATE_SAME_ACCESS)) return 5;
@@ -192,14 +211,23 @@ int Hold(HINSTANCE instance) {
             return 5;
         }
     }
+    MicrophoneHotkey micInput;
+    VolumeEdge edgeInput;
+    if (supported && !HonorHandlesHotkeys()) {
+        microphone = &micInput;
+        edge = &edgeInput;
+        micInput.Start(window);
+        edgeInput.Start(window);
+    }
     UpdateTray(window, NIM_ADD);
     const bool announced = SetEvent(ready.value) != FALSE;
     bool running = announced;
     DWORD wait = WAIT_OBJECT_0;
-    const HANDLE events[]{stop.value, migrate.value};
     bool migrationStarted = false;
     while (running) {
-        wait = MsgWaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, INFINITE, QS_ALLINPUT);
+        const HANDLE events[]{stop.value, migrate.value, edgeInput.Event()};
+        const DWORD count = events[2] ? ARRAYSIZE(events) : ARRAYSIZE(events) - 1;
+        wait = MsgWaitForMultipleObjects(count, events, FALSE, INFINITE, QS_ALLINPUT);
         if (wait == WAIT_OBJECT_0 + 1) {
             if (!migrationStarted) {
                 try {
@@ -211,7 +239,11 @@ int Hold(HINSTANCE instance) {
             }
             continue;
         }
-        if (wait != WAIT_OBJECT_0 + ARRAYSIZE(events)) break;
+        if (count == ARRAYSIZE(events) && wait == WAIT_OBJECT_0 + 2) {
+            edgeInput.FinishRead(LocalDesktop());
+            continue;
+        }
+        if (wait != WAIT_OBJECT_0 + count) break;
         MSG message{};
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
             if (message.message == WM_QUIT) { running = false; break; }
@@ -228,6 +260,8 @@ int Hold(HINSTANCE instance) {
         }
         if (listener.joinable()) listener.detach();
     }
+    microphone = nullptr;
+    edge = nullptr;
     UpdateTray(window, NIM_DELETE);
     DestroyWindow(window);
     ReleaseMutex(owner.value);
