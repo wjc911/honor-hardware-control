@@ -16,7 +16,7 @@ $front = Join-Path $installRoot 'HonorWin32.exe'
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $taskName = "HonorHardwareControl-$sid"
 $prefs = 'HKCU:\Software\HonorHardwareControl'
-$arp = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
+
 $shortcutFolder = Join-Path ([Environment]::GetFolderPath('Programs')) 'HONOR Hardware Control'
 
 function Assert([bool]$Condition, [string]$Message) {
@@ -28,7 +28,26 @@ function PackageValue([string]$Msi, [string]$Name) {
     $query = 'SELECT Value FROM Property WHERE Property = ''{0}''' -f $Name
     $view = $database.OpenView($query)
     $view.Execute()
-    $view.Fetch().StringData(1)
+    $view.Fetch().StringData(1).Trim()
+}
+
+Add-Type -TypeDefinition @"
+using System.Runtime.InteropServices;
+using System.Text;
+public static class HonorInstallerProduct {
+    [DllImport("msi.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    public static extern uint MsiGetProductInfoExW(string product, string sid, uint context,
+        string property, StringBuilder result, ref uint length);
+}
+"@
+
+function InstalledVersion([string]$Product) {
+    $result = New-Object Text.StringBuilder 128
+    [uint32]$characters = $result.Capacity
+    $status = [HonorInstallerProduct]::MsiGetProductInfoExW($Product, $null, 2, 'VersionString', $result, [ref]$characters)
+    if ($status -eq 1605) { return '' }
+    Assert ($status -eq 0) "Per-user Windows Installer query failed for $Product with error $status"
+    $result.ToString()
 }
 
 function Invoke-Msi([string]$Action, [string]$Target, [string]$Step, [int]$Expected = 0) {
@@ -63,8 +82,7 @@ function Get-OwnTask {
 function Assert-Installed([string]$Product, [string]$Version) {
     Assert (Test-Path -LiteralPath $front -PathType Leaf) 'Settings executable missing'
     Assert (Test-Path -LiteralPath $background -PathType Leaf) 'Background executable missing'
-    $entry = Get-ItemProperty -LiteralPath "$arp\$Product"
-    Assert ($entry.DisplayVersion -eq $Version) "Uninstall entry does not show version $Version"
+    Assert ((InstalledVersion $Product) -eq $Version) "Per-user product registration does not show version $Version"
     Assert ((Get-Item -LiteralPath $front).VersionInfo.FileVersion -eq $Version) 'Settings file version mismatch'
     Assert ((Get-Item -LiteralPath $background).VersionInfo.FileVersion -eq $Version) 'Background file version mismatch'
     Assert ((Get-ChildItem -LiteralPath $shortcutFolder -Filter '*.lnk').Count -eq 3) 'Start menu shortcuts missing'
@@ -112,7 +130,7 @@ try {
 
     Invoke-Msi '/i' $Second 'upgrade'
     Assert-Installed $secondProduct $secondVersion
-    Assert (!(Test-Path -LiteralPath "$arp\$firstProduct")) 'Old package still registered'
+    Assert (!(InstalledVersion $firstProduct)) 'Old package still registered'
     Assert ((Get-ItemProperty -LiteralPath $prefs).Language -eq 'ja') 'Language preference lost'
     Wait-Ready $true
 
@@ -123,6 +141,7 @@ try {
     Wait-Ready $true
 
     Invoke-Msi '/x' $secondProduct 'uninstall'
+    Assert (!(InstalledVersion $secondProduct)) 'Uninstall left a product registration'
     Assert (!(Get-OwnTask)) 'Uninstall left a logon task'
     Assert (!(Get-Process -Name HonorBackground -ErrorAction SilentlyContinue)) 'Uninstall left a running process'
     Assert (!(Test-Path -LiteralPath $front) -and !(Test-Path -LiteralPath $background)) 'Uninstall left program files'
@@ -137,7 +156,7 @@ try {
 } finally {
     if (Test-Path -LiteralPath $background) { $null = Background-Code '--disable --quiet' }
     foreach ($product in @($firstProduct,$secondProduct)) {
-        if ($product -and (Test-Path -LiteralPath "$arp\$product")) {
+        if ($product -and (InstalledVersion $product)) {
             Start-Process -FilePath "$env:SystemRoot\System32\msiexec.exe" -ArgumentList "/x $product /qn /norestart" -WindowStyle Hidden -Wait
         }
     }
