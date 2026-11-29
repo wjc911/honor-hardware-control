@@ -2,8 +2,10 @@
 #define NOMINMAX
 #include <windows.h>
 #include <shellapi.h>
+#include <strsafe.h>
 #include <tlhelp32.h>
 
+#include "AppResource.h"
 #include "BackgroundTask.h"
 #include "NativeDeviceState.h"
 
@@ -12,6 +14,9 @@
 namespace {
 using namespace background;
 constexpr UINT openSettings = WM_APP + 1;
+constexpr UINT trayMessage = WM_APP + 2;
+constexpr UINT trayId = 1;
+UINT taskbarCreated{};
 
 std::wstring SettingsPath() {
     const auto path = ModulePath();
@@ -44,17 +49,47 @@ bool HonorHandlesHotkeys() {
     return false;
 }
 
+void OpenSettings(HWND window) {
+    if (const HWND existing = FindWindowW(L"HonorUiWin32", nullptr)) {
+        if (IsIconic(existing)) ShowWindowAsync(existing, SW_RESTORE);
+        SetForegroundWindow(existing);
+        return;
+    }
+    const auto executable = SettingsPath();
+    if (!executable.empty()) ShellExecuteW(window, L"open", executable.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+void UpdateTray(HWND window, DWORD message) {
+    NOTIFYICONDATAW icon{};
+    icon.cbSize = sizeof(icon);
+    icon.hWnd = window;
+    icon.uID = trayId;
+    if (message == NIM_ADD) {
+        const auto instance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(window, GWLP_HINSTANCE));
+        icon.hIcon = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(IDI_HARDWARE_CONTROL),
+            IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
+        icon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+        icon.uCallbackMessage = trayMessage;
+        StringCchCopyW(icon.szTip, ARRAYSIZE(icon.szTip), L"HONOR Hardware Control");
+    }
+    if (Shell_NotifyIconW(message, &icon) && message == NIM_ADD) {
+        icon.uVersion = NOTIFYICON_VERSION_4;
+        Shell_NotifyIconW(NIM_SETVERSION, &icon);
+    }
+}
+
 LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM value, LPARAM data) {
+    if (taskbarCreated && message == taskbarCreated) {
+        UpdateTray(window, NIM_ADD);
+        return 0;
+    }
+    if (message == trayMessage) {
+        const UINT action = LOWORD(data);
+        if (action == NIN_SELECT || action == NIN_KEYSELECT) OpenSettings(window);
+        return 0;
+    }
     if (message == openSettings) {
-        if (LocalDesktop() && !HonorHandlesHotkeys()) {
-            if (const HWND existing = FindWindowW(L"HonorUiWin32", nullptr)) {
-                if (IsIconic(existing)) ShowWindow(existing, SW_RESTORE);
-                SetForegroundWindow(existing);
-            } else {
-                const auto exe = SettingsPath();
-                if (!exe.empty()) ShellExecuteW(window, L"open", exe.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-            }
-        }
+        if (LocalDesktop() && !HonorHandlesHotkeys()) OpenSettings(window);
         return 0;
     }
     if (message == WM_CLOSE || (message == WM_ENDSESSION && value)) {
@@ -106,6 +141,7 @@ int Hold(HINSTANCE instance) {
     const Handle stop(CreateEventW(objects.Security(), TRUE, FALSE, objects.Name(stopName).c_str()));
     const Handle ready(CreateEventW(objects.Security(), TRUE, FALSE, objects.Name(readyName).c_str()));
     if (!stop.value || !ready.value || !ResetEvent(stop.value) || !ResetEvent(ready.value)) return 3;
+    taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     WNDCLASSW type{};
     type.hInstance = instance;
     type.lpfnWndProc = Procedure;
@@ -127,6 +163,7 @@ int Hold(HINSTANCE instance) {
             return 5;
         }
     }
+    UpdateTray(window, NIM_ADD);
     const bool announced = SetEvent(ready.value) != FALSE;
     bool running = announced;
     DWORD wait = WAIT_OBJECT_0;
@@ -149,6 +186,7 @@ int Hold(HINSTANCE instance) {
         }
         if (listener.joinable()) listener.detach();
     }
+    UpdateTray(window, NIM_DELETE);
     DestroyWindow(window);
     ReleaseMutex(owner.value);
     return announced && wait != WAIT_FAILED ? 0 : 6;

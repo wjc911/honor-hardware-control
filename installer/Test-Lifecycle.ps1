@@ -32,12 +32,40 @@ function PackageValue([string]$Msi, [string]$Name) {
 }
 
 Add-Type -TypeDefinition @"
+using System;
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text;
 public static class HonorInstallerProduct {
     [DllImport("msi.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
     public static extern uint MsiGetProductInfoExW(string product, string sid, uint context,
         string property, StringBuilder result, ref uint length);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr LoadLibraryEx(string path, IntPtr reserved, uint flags);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr FindResource(IntPtr module, IntPtr name, IntPtr type);
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr LoadResource(IntPtr module, IntPtr resource);
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr LockResource(IntPtr resource);
+    [DllImport("kernel32.dll")]
+    private static extern int SizeofResource(IntPtr module, IntPtr resource);
+    [DllImport("kernel32.dll")]
+    private static extern bool FreeLibrary(IntPtr module);
+
+    public static string Manifest(string path) {
+        IntPtr module = LoadLibraryEx(path, IntPtr.Zero, 0x22);
+        if (module == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        try {
+            IntPtr resource = FindResource(module, new IntPtr(1), new IntPtr(24));
+            IntPtr data = resource == IntPtr.Zero ? IntPtr.Zero : LockResource(LoadResource(module, resource));
+            if (data == IntPtr.Zero) throw new InvalidOperationException("Embedded manifest missing");
+            byte[] bytes = new byte[SizeofResource(module, resource)];
+            Marshal.Copy(data, bytes, 0, bytes.Length);
+            return Encoding.UTF8.GetString(bytes);
+        } finally { FreeLibrary(module); }
+    }
 }
 "@
 
@@ -116,6 +144,8 @@ function Assert-Installed([string]$Product, [string]$Version) {
     Assert ((Get-Item -LiteralPath $background).VersionInfo.FileVersion -eq $Version) 'Background file version mismatch'
     Assert ((Get-ChildItem -LiteralPath $shortcutFolder -Filter '*.lnk').Count -eq 3) 'Start menu shortcuts missing'
     Assert (!(Get-ChildItem -LiteralPath $installRoot -Filter '*.dll' -Recurse)) 'Unexpected bundled DLL'
+    Assert ([HonorInstallerProduct]::Manifest($front) -match 'level\s*=\s*["'']requireAdministrator["'']') 'Settings launch should ask Windows for administrator rights'
+    Assert ([HonorInstallerProduct]::Manifest($background) -match 'level\s*=\s*["'']asInvoker["'']') 'The tray and hotkey host must use the launch token'
 }
 
 $First = (Resolve-Path -LiteralPath $First).Path
@@ -128,18 +158,20 @@ $secondVersion = PackageValue $Second 'ProductVersion'
 Assert (!(Test-Path -LiteralPath $installRoot) -and !(Get-OwnTask) -and !(Test-Path -LiteralPath $prefs)) 'Use a clean Windows profile for this test.'
 
 try {
+    Invoke-Msi '/i' $BrokenUpgrade 'install-rollback' 1603
+    $failureLog = Get-Content -LiteralPath (Join-Path $logPath 'install-rollback.log') -Raw
+    Assert ($failureLog -match 'Intentional installation failure for rollback testing') 'Install did not reach the rollback test action'
+    Assert (!(Get-OwnTask)) 'Failed install left a logon task'
+    Assert (!(Get-Process -Name HonorBackground -ErrorAction SilentlyContinue)) 'Failed install left a running process'
+    Assert (!(Test-Path -LiteralPath $front) -and !(Test-Path -LiteralPath $background)) 'Failed install left program files'
+
     Invoke-Msi '/i' $First 'install'
     Assert-Installed $firstProduct $firstVersion
-    Assert (!(Get-OwnTask)) 'First install enabled startup without opt-in'
-    $status = Background-Code '--status'
-    Assert ($status -eq 1) "Expected an inactive background after first install, status was $status"
+    Wait-Ready $true
     Test-SettingsLaunch
 
     if (!(Test-Path -LiteralPath $prefs)) { $null = New-Item -Path $prefs }
     New-ItemProperty -LiteralPath $prefs -Name Language -Value 'ja' -PropertyType String -Force | Out-Null
-    $enableStatus = Background-Code '--enable --quiet'
-    Assert ($enableStatus -eq 0) ('Could not register and start the logon task (0x{0:X8})' -f $enableStatus)
-    Wait-Ready $true
     $task = Get-OwnTask
     Assert ($task.State -eq 'Running') 'Windows Task Scheduler does not report Running'
     Assert ($task.Triggers.Count -eq 1 -and $task.Triggers[0].CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger') 'Missing logon trigger'
@@ -154,7 +186,7 @@ try {
     $oldHash = (Get-FileHash -LiteralPath $front).Hash
     Invoke-Msi '/i' $BrokenUpgrade 'upgrade-rollback' 1603
     $failureLog = Get-Content -LiteralPath (Join-Path $logPath 'upgrade-rollback.log') -Raw
-    Assert ($failureLog -match 'Intentional upgrade failure for rollback testing') 'Upgrade did not reach the rollback test action'
+    Assert ($failureLog -match 'Intentional installation failure for rollback testing') 'Upgrade did not reach the rollback test action'
     Assert-Installed $firstProduct $firstVersion
     Assert ((Get-FileHash -LiteralPath $front).Hash -eq $oldHash) 'Old program was not restored'
     Wait-Ready $true
@@ -169,6 +201,9 @@ try {
     Assert ((Background-Code '--disable --quiet') -eq 0) 'Could not disable background'
     Wait-Ready $false
     Assert (!(Get-OwnTask)) 'Disable left a logon task'
+    Invoke-Msi '/fa' $secondProduct 'repair-disabled'
+    Assert (!(Get-OwnTask)) 'Repair re-enabled the disabled background'
+    Wait-Ready $false
     Assert ((Background-Code '--enable --quiet') -eq 0) 'Could not re-enable background'
     Wait-Ready $true
 
@@ -182,7 +217,7 @@ try {
 
     Invoke-Msi '/i' $Second 'reinstall'
     Assert-Installed $secondProduct $secondVersion
-    Assert (!(Get-OwnTask)) 'Reinstall silently enabled startup'
+    Wait-Ready $true
     Invoke-Msi '/x' $secondProduct 'final-uninstall'
     Write-Host 'Lifecycle passed'
 } finally {

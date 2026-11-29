@@ -4,6 +4,10 @@
     <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version is already installed." />
     <MediaTemplate EmbedCab="yes" />
     <Property Id="MSIDISABLERMRESTART" Value="1" />
+    <Property Id="BACKGROUND_AUTO_SETUP">
+      <RegistrySearch Id="FindBackgroundAutoSetup" Root="HKCU" Key="Software\HonorHardwareControl\Installer"
+                      Name="BackgroundAutoSetup" Type="raw" />
+    </Property>
     <Icon Id="HardwareControlIcon" SourceFile="$(var.AppIcon)" />
     <Property Id="ARPPRODUCTICON" Value="HardwareControlIcon" />
 
@@ -20,6 +24,8 @@
             <File Id="BackgroundFile" Source="$(var.BackgroundExe)" />
             <RegistryValue Root="HKCU" Key="Software\HonorHardwareControl\Installer" Name="Background"
                            Type="integer" Value="1" KeyPath="yes" />
+            <RegistryValue Root="HKCU" Key="Software\HonorHardwareControl\Installer" Name="BackgroundAutoSetup"
+                           Type="integer" Value="1" />
           </Component>
         </Directory>
       </Directory>
@@ -52,20 +58,20 @@
     <CustomAction Id="RestoreBackground" BinaryRef="Maintenance" DllEntry="RestoreBackground" Execute="rollback" />
     <CustomAction Id="StopBackground" BinaryRef="Maintenance" DllEntry="StopBackground" Execute="deferred" />
     <CustomAction Id="ApplyBackground" BinaryRef="Maintenance" DllEntry="ApplyBackground" Execute="deferred" />
-    <CustomAction Id="ResumeBackground" BinaryRef="Maintenance" DllEntry="ResumeBackground" Execute="commit" Return="ignore" />
+    <CustomAction Id="StopNewBackground" BinaryRef="Maintenance" DllEntry="StopNewBackground" Execute="rollback" />
+    <CustomAction Id="StartBackground" BinaryRef="Maintenance" DllEntry="StartBackground" Execute="deferred" />
     <?if $(var.TestFailure) = yes ?>
     <CustomAction Id="RejectTestUpgrade" BinaryRef="Maintenance" DllEntry="RejectTestUpgrade" Execute="deferred" />
     <?endif?>
     <InstallExecuteSequence>
       <Custom Action="InspectBackground" Before="InstallValidate" Condition="NOT UPGRADINGPRODUCTCODE" />
-      <Custom Action="RestoreBackground" Before="StopBackground" Condition="NOT UPGRADINGPRODUCTCODE AND (Installed OR WIX_UPGRADE_DETECTED)" />
+      <Custom Action="RestoreBackground" Before="StopBackground" Condition="NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="StopBackground" Before="RemoveFiles" Condition="NOT UPGRADINGPRODUCTCODE AND (Installed OR WIX_UPGRADE_DETECTED)" />
-      <Custom Action="ApplyBackground" After="InstallFiles" Condition="NOT UPGRADINGPRODUCTCODE AND NOT (REMOVE = &quot;ALL&quot;) AND (Installed OR WIX_UPGRADE_DETECTED)" />
+      <Custom Action="StopNewBackground" After="InstallFiles" Condition="NOT UPGRADINGPRODUCTCODE AND REMOVE &lt;&gt; &quot;ALL&quot;" />
+      <Custom Action="ApplyBackground" After="StopNewBackground" Condition="NOT UPGRADINGPRODUCTCODE AND REMOVE &lt;&gt; &quot;ALL&quot;" />
+      <Custom Action="StartBackground" After="ApplyBackground" Condition="NOT UPGRADINGPRODUCTCODE AND REMOVE &lt;&gt; &quot;ALL&quot;" />
       <?if $(var.TestFailure) = yes ?>
-      <Custom Action="RejectTestUpgrade" After="ApplyBackground" Condition="WIX_UPGRADE_DETECTED" />
-      <Custom Action="ResumeBackground" After="RejectTestUpgrade" Condition="NOT UPGRADINGPRODUCTCODE AND NOT (REMOVE = &quot;ALL&quot;) AND (Installed OR WIX_UPGRADE_DETECTED)" />
-      <?else?>
-      <Custom Action="ResumeBackground" After="ApplyBackground" Condition="NOT UPGRADINGPRODUCTCODE AND NOT (REMOVE = &quot;ALL&quot;) AND (Installed OR WIX_UPGRADE_DETECTED)" />
+      <Custom Action="RejectTestUpgrade" After="StartBackground" Condition="NOT UPGRADINGPRODUCTCODE AND REMOVE &lt;&gt; &quot;ALL&quot;" />
       <?endif?>
     </InstallExecuteSequence>
   </Package>

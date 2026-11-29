@@ -58,13 +58,41 @@ bool ExecutableInUse(const std::wstring& path) {
     return false;
 }
 
-enum class Stage { stop, apply, restore, resume };
+HRESULT StopBackgroundHost(IRegisteredTask* task, const std::wstring& executable) {
+    if (task) {
+        const HRESULT hr = task->put_Enabled(VARIANT_FALSE);
+        if (FAILED(hr)) return hr;
+    }
+    if (!StopHost()) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    const auto deadline = GetTickCount64() + 5000;
+    while (ExecutableInUse(executable)) {
+        if (GetTickCount64() >= deadline) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        Sleep(50);
+    }
+    return S_OK;
+}
+
+HRESULT StartBackgroundHost(IRegisteredTask& task) {
+    if (Ready()) return S_OK;
+    const HRESULT hr = Task::Run(task);
+    if (hr == SCHED_E_USER_NOT_LOGGED_ON) return S_OK; // The logon trigger will handle the next session.
+    if (FAILED(hr)) return hr;
+    const auto deadline = GetTickCount64() + 10000;
+    while (!Ready()) {
+        if (GetTickCount64() >= deadline) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        Sleep(50);
+    }
+    return S_OK;
+}
+
+enum class Stage { stop, apply, restore, stopNew, start };
 
 UINT ChangeBackground(MSIHANDLE install, Stage stage) {
     const auto data = Property(install, L"CustomActionData");
     if (data.size() < 3) return Fail(install, L"Missing maintenance parameters", E_INVALIDARG);
     const auto previous = static_cast<TaskState>(data[0]);
     const bool remove = data[1] == L'X';
+    const bool enable = previous == TaskState::absent ? data[1] == L'A' : previous != TaskState::disabled;
     const std::wstring directory = data.substr(2);
     const auto executable = directory + L"HonorBackground.exe";
     const ComApartment com;
@@ -85,23 +113,12 @@ UINT ChangeBackground(MSIHANDLE install, Stage stage) {
     case Stage::stop:
         if (ExecutableInUse(directory + L"HonorWin32.exe"))
             return Fail(install, L"Close Hardware Control and stop active display or fan controls before maintenance", E_ACCESSDENIED);
-        if (task) hr = task->put_Enabled(VARIANT_FALSE);
-        if (SUCCEEDED(hr) && !StopHost()) hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
-        if (SUCCEEDED(hr)) {
-            const auto deadline = GetTickCount64() + 5000;
-            while (ExecutableInUse(executable)) {
-                if (GetTickCount64() >= deadline)
-                    return Fail(install, L"The old background executable did not exit", HRESULT_FROM_WIN32(ERROR_TIMEOUT));
-                Sleep(50);
-            }
-        }
+        hr = StopBackgroundHost(task.Get(), executable);
         if (SUCCEEDED(hr) && remove && task) hr = scheduler.Remove();
         break;
     case Stage::apply:
-        if (!remove && previous != TaskState::absent) {
-            if (!task) hr = scheduler.Register(executable, previous != TaskState::disabled, task);
-            else hr = task->put_Enabled(previous != TaskState::disabled ? VARIANT_TRUE : VARIANT_FALSE);
-        }
+        if (task) hr = task->put_Enabled(enable ? VARIANT_TRUE : VARIANT_FALSE);
+        else if (enable || previous == TaskState::disabled) hr = scheduler.Register(executable, enable, task);
         break;
     case Stage::restore:
         if (previous == TaskState::absent) {
@@ -112,8 +129,12 @@ UINT ChangeBackground(MSIHANDLE install, Stage stage) {
             if (SUCCEEDED(hr) && previous == TaskState::running && !Ready()) hr = Task::Run(*task.Get());
         }
         break;
-    case Stage::resume:
-        if (previous == TaskState::running && !Ready() && task) hr = Task::Run(*task.Get());
+    case Stage::stopNew:
+        hr = StopBackgroundHost(task.Get(), executable);
+        break;
+    case Stage::start:
+        if (enable) hr = task ? StartBackgroundHost(*task.Get()) : E_UNEXPECTED;
+        if (FAILED(hr)) return Fail(install, L"Could not start the background after installation", hr);
         break;
     }
     return SUCCEEDED(hr) ? ERROR_SUCCESS : Fail(install, L"Background maintenance failed", hr);
@@ -135,8 +156,9 @@ extern "C" __declspec(dllexport) UINT __stdcall InspectBackground(MSIHANDLE inst
     if (SUCCEEDED(hr)) hr = scheduler.Inspect(directory + L"HonorBackground.exe", state, registered);
     if (FAILED(hr)) return Fail(install, L"Could not inspect the current background task", hr);
     const bool remove = Property(install, L"REMOVE") == L"ALL";
-    const std::wstring data = std::wstring{static_cast<wchar_t>(state), remove ? L'X' : L'I'} + directory;
-    const wchar_t* names[]{L"StopBackground", L"ApplyBackground", L"RestoreBackground", L"ResumeBackground"};
+    const bool autoSetup = Property(install, L"BACKGROUND_AUTO_SETUP").empty();
+    const std::wstring data = std::wstring{static_cast<wchar_t>(state), remove ? L'X' : autoSetup ? L'A' : L'I'} + directory;
+    const wchar_t* names[]{L"StopBackground", L"ApplyBackground", L"RestoreBackground", L"StopNewBackground", L"StartBackground"};
     for (const auto* name : names) {
         if (MsiSetPropertyW(install, name, data.c_str()) != ERROR_SUCCESS)
             return Fail(install, L"Could not prepare background maintenance", E_FAIL);
@@ -153,11 +175,15 @@ extern "C" __declspec(dllexport) UINT __stdcall ApplyBackground(MSIHANDLE instal
 extern "C" __declspec(dllexport) UINT __stdcall RestoreBackground(MSIHANDLE install) {
     return ChangeBackground(install, Stage::restore);
 }
-extern "C" __declspec(dllexport) UINT __stdcall ResumeBackground(MSIHANDLE install) {
-    return ChangeBackground(install, Stage::resume);
+extern "C" __declspec(dllexport) UINT __stdcall StopNewBackground(MSIHANDLE install) {
+    return ChangeBackground(install, Stage::stopNew);
+}
+
+extern "C" __declspec(dllexport) UINT __stdcall StartBackground(MSIHANDLE install) {
+    return ChangeBackground(install, Stage::start);
 }
 #ifdef HONOR_INSTALLER_TEST
 extern "C" __declspec(dllexport) UINT __stdcall RejectTestUpgrade(MSIHANDLE install) {
-    return Fail(install, L"Intentional upgrade failure for rollback testing", E_FAIL);
+    return Fail(install, L"Intentional installation failure for rollback testing", E_FAIL);
 }
 #endif

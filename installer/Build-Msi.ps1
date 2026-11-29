@@ -16,7 +16,7 @@ $variant = if ($TestFailure) { "$Version-failure" } else { $Version }
 $stage = Join-Path $PSScriptRoot "out\$variant"
 $null = New-Item -ItemType Directory -Path $stage -Force
 $nativeSource = Join-Path (Split-Path -Parent $PSScriptRoot) 'desktop-prototypes'
-& (Join-Path $nativeSource 'Build.ps1') -NativeOnly -NoVendorAudio -ProductVersion $Version -OutputRoot $stage
+& (Join-Path $nativeSource 'Build.ps1') -NativeOnly -NoVendorAudio -RequireAdministrator -ProductVersion $Version -OutputRoot $stage
 if ($LASTEXITCODE -ne 0) { throw 'Win32 compilation failed.' }
 
 $vswhere = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio\Installer\vswhere.exe'
@@ -35,7 +35,7 @@ $batch = Join-Path $stage 'build-installer.cmd'
 @echo off
 call "$vcvars" >nul
 if errorlevel 1 exit /b 1
-rc /nologo /i "$stage" /fo Background.res "$PSScriptRoot\Version.rc"
+rc /nologo /d HONOR_WITH_VERSION /i "$nativeSource" /i "$stage" /fo Background.res "$nativeSource\Win32.rc"
 if errorlevel 1 exit /b 1
 cl /nologo /std:c++17 /utf-8 /O2 /DNDEBUG /DUNICODE /D_UNICODE /EHsc /MT /I"$nativeSource" "$PSScriptRoot\HonorBackground.cpp" Background.res /Fo:HonorBackground.obj /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED user32.lib /OUT:HonorBackground.exe
 if errorlevel 1 exit /b 1
