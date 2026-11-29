@@ -4,8 +4,7 @@
     <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version is already installed." />
     <MediaTemplate EmbedCab="yes" />
     <Property Id="MSIDISABLERMRESTART" Value="1" />
-    <Property Id="MSIUSEREALADMINDETECTION" Value="1" />
-    <Launch Condition="Installed OR AdminUser" Message="Install HONOR Hardware Control from your Windows administrator account." />
+    <Property Id="MSIDEPLOYMENTCOMPLIANT" Value="1" />
     <Icon Id="HardwareControlIcon" SourceFile="$(var.AppIcon)" />
     <Property Id="ARPPRODUCTICON" Value="HardwareControlIcon" />
 

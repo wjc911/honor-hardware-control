@@ -32,6 +32,24 @@ function PackageValue([string]$Msi, [string]$Name) {
     $view.Fetch().StringData(1).Trim()
 }
 
+function Assert-PackageElevation([string]$Msi) {
+    Assert ((PackageValue $Msi 'ALLUSERS') -eq '1') 'The MSI must request a per-machine install'
+    $database = (New-Object -ComObject WindowsInstaller.Installer).OpenDatabase($Msi, 0)
+    $wordCount = [int]$database.SummaryInformation(0).Property(15)
+    Assert (($wordCount -band 8) -eq 0) 'The MSI summary suppresses Windows Installer elevation'
+
+    $tables = $database.OpenView('SELECT `Name` FROM `_Tables` WHERE `Name` = ''LaunchCondition''')
+    $null = $tables.Execute()
+    if ($tables.Fetch()) {
+        $conditions = $database.OpenView('SELECT `Condition` FROM `LaunchCondition`')
+        $null = $conditions.Execute()
+        while ($row = $conditions.Fetch()) {
+            Assert ($row.StringData(1) -notmatch '\b(AdminUser|Privileged|MsiRunningElevated)\b') `
+                'A launch condition checks privileges before Windows Installer can request UAC consent'
+        }
+    }
+}
+
 Add-Type -TypeDefinition @"
 using System;
 using System.ComponentModel;
@@ -219,6 +237,9 @@ function Assert-Installed([string]$Product, [string]$Version) {
 $First = (Resolve-Path -LiteralPath $First).Path
 $Second = (Resolve-Path -LiteralPath $Second).Path
 $BrokenUpgrade = (Resolve-Path -LiteralPath $BrokenUpgrade).Path
+foreach ($package in $First, $Second, $BrokenUpgrade) {
+    Assert-PackageElevation $package
+}
 $firstProduct = PackageValue $First 'ProductCode'
 $secondProduct = PackageValue $Second 'ProductCode'
 $firstVersion = PackageValue $First 'ProductVersion'
