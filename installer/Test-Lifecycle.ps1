@@ -63,7 +63,12 @@ function Invoke-Msi([string]$Action, [string]$Target, [string]$Step, [int]$Expec
 }
 
 function Background-Code([string]$Arguments) {
-    $process = Start-Process -FilePath $background -ArgumentList $Arguments -WindowStyle Hidden -PassThru
+    $launch = [Diagnostics.ProcessStartInfo]::new()
+    $launch.FileName = $background
+    $launch.Arguments = $Arguments
+    $launch.UseShellExecute = $false
+    $launch.CreateNoWindow = $true
+    $process = [Diagnostics.Process]::Start($launch)
     if (!$process.WaitForExit(10000)) {
         $process.Kill()
         $null = $process.WaitForExit(4000)
@@ -126,7 +131,8 @@ try {
     Invoke-Msi '/i' $First 'install'
     Assert-Installed $firstProduct $firstVersion
     Assert (!(Get-OwnTask)) 'First install enabled startup without opt-in'
-    Assert ((Background-Code '--status') -eq 1) 'First install started the background host'
+    $status = Background-Code '--status'
+    Assert ($status -eq 1) "Expected an inactive background after first install, status was $status"
     Test-SettingsLaunch
 
     if (!(Test-Path -LiteralPath $prefs)) { $null = New-Item -Path $prefs }

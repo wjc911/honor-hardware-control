@@ -175,18 +175,24 @@ HRESULT Configure(bool enabled) {
 }
 }
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command, int) {
-    const std::wstring_view mode(command);
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
+    int count{};
+    wchar_t** args = CommandLineToArgvW(GetCommandLineW(), &count);
+    if (!args) return 2;
+    const std::wstring mode = count >= 2 ? args[1] : L"";
+    const bool quiet = count == 3 && std::wstring_view(args[2]) == L"--quiet";
+    LocalFree(args);
+    if (count != 2 && !(quiet && (mode == L"--enable" || mode == L"--disable"))) return 2;
     if (mode == L"--status") return background::Ready() ? 0 : 1;
     if (mode == L"--stop") return background::StopHost() ? 0 : 1;
     const auto com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (FAILED(com)) return 2;
     int result = 2;
     if (mode == L"--run") result = Hold(instance);
-    else if (mode == L"--enable" || mode == L"--disable" || mode == L"--enable --quiet" || mode == L"--disable --quiet") {
-        const bool enabled = mode.substr(0, 8) == L"--enable";
+    else if (mode == L"--enable" || mode == L"--disable") {
+        const bool enabled = mode == L"--enable";
         const HRESULT hr = Configure(enabled);
-        if (mode.find(L"--quiet") == std::wstring_view::npos) {
+        if (!quiet) {
             const auto* message = FAILED(hr) ? L"Windows could not complete the background task change." :
                 enabled ? L"Background hotkeys are enabled at sign-in." : L"Background hotkeys have been disabled.";
             MessageBoxW(nullptr, message, L"HONOR Hardware Control", MB_OK | (FAILED(hr) ? MB_ICONERROR : MB_ICONINFORMATION));
