@@ -286,6 +286,7 @@ struct Control {
     Setting* option{};
     Setting* slider{};
     int sliderPart{};
+    bool sliderHasValue{};
 };
 
 enum class Art { card, heading, subheading, hint, paragraph, row, rule, tableHead, difference, chargeValue };
@@ -554,9 +555,8 @@ void Slider(Panel& panel, Setting& field, int part, const std::wstring& name, RE
     SetWindowLongPtrW(handle, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(control.get()));
     SetWindowSubclass(handle, FocusControl, 1, reinterpret_cast<DWORD_PTR>(control.get()));
     SetWindowSubclass(handle, SliderProcedure, 2, 0);
-    SendMessageW(handle, TBM_SETRANGE, FALSE, part ? MAKELPARAM(part == 1 ? 0 : 1, part == 1 ? 19 : 20) :
-                                                        MAKELPARAM(field.def->min, field.def->max));
-    SendMessageW(handle, TBM_SETPAGESIZE, 0, part ? 1 : 5);
+    SendMessageW(handle, TBM_SETRANGE, FALSE, part ? MAKELPARAM(0, 100) : MAKELPARAM(field.def->min, field.def->max));
+    SendMessageW(handle, TBM_SETPAGESIZE, 0, 5);
     SetPropW(handle, (L"HonorUi.Slider." + std::wstring(field.def->key) + L"." + std::to_wstring(part)).c_str(),
              reinterpret_cast<HANDLE>(1));
     panel.controls.push_back(std::move(control));
@@ -572,8 +572,10 @@ void PaintSlider(HWND handle, HDC dc) {
     Fill(dc, area, surface);
     if (channel.right <= channel.left || thumb.bottom <= thumb.top) return;
     const LONG middle = (thumb.top + thumb.bottom) / 2;
-    const LONG center = std::clamp((thumb.left + thumb.right) / 2, channel.left, channel.right);
     Round(dc, {channel.left, middle - Px(2), channel.right, middle + Px(2)}, Px(2), line, line);
+    const auto* control = reinterpret_cast<const Control*>(GetWindowLongPtrW(handle, GWLP_USERDATA));
+    if (!control || !control->sliderHasValue) return;
+    const LONG center = std::clamp((thumb.left + thumb.right) / 2, channel.left, channel.right);
     const LONG fillStart = reversed ? center : channel.left;
     const LONG fillEnd = reversed ? channel.right : center;
     if (enabled && fillEnd > fillStart)
@@ -808,7 +810,7 @@ void PaintPanel(Panel& panel, HDC dc, const RECT& clip) {
             break;
         case Art::chargeValue: {
             devices::ChargeWindow limits;
-            const bool valid = devices::ChargeWindow::Parse(drawing.setting->draft, limits);
+            const bool valid = devices::ChargeWindow::ParseReadback(drawing.setting->draft, limits);
             std::wstring label = drawing.text + L"  ";
             label += valid ? std::to_wstring(drawing.gutter == 1 ? limits.start : limits.stop) + L"%" : L"—";
             WrappedText(dc, theme.smallText, label, rect, muted);
@@ -915,12 +917,22 @@ void Slide(Panel& panel, HWND handle, UINT notification) {
     if (control->sliderPart) {
         devices::ChargeWindow limits;
         if (!devices::ChargeWindow::Parse(field.draft, limits)) return;
-        int start = std::clamp((limits.start + 2) / 5, 0, 19);
-        int stop = std::clamp((limits.stop + 2) / 5, 1, 20);
-        if (control->sliderPart == 1) start = std::min(position, stop - 1);
-        else stop = std::max(position, start + 1);
-        limits = {start * 5, stop * 5};
-        if (limits.Key() != field.draft) Edited(field, limits.Key(), false);
+        constexpr int step = 5;
+        const bool lower = control->sliderPart == 1;
+        const int previous = lower ? limits.start : limits.stop;
+        if (position != previous) {
+            const bool stepAction = notification == TB_LINEUP || notification == TB_LINEDOWN ||
+                notification == TB_PAGEUP || notification == TB_PAGEDOWN;
+            int threshold = (position + step / 2) / step * step;
+            if (stepAction)
+                threshold = (position > previous ? previous / step + 1 : (previous - 1) / step) * step;
+            const int next = lower ? std::min(threshold, (limits.stop - 1) / step * step) :
+                std::max(threshold, (limits.start / step + 1) * step);
+            if ((position > previous && next > previous) || (position < previous && next < previous)) {
+                (lower ? limits.start : limits.stop) = next;
+                Edited(field, limits.Key(), false);
+            }
+        }
     } else if (field.draft != std::to_wstring(position)) {
         Edited(field, std::to_wstring(position), false);
     }
@@ -1406,20 +1418,20 @@ void UpdatePanelValues(Panel& panel, const Setting* only) {
         if (control->slider) {
             const Setting& field = *control->slider;
             int position = devices::IntValue(field.draft);
-            bool valid = true;
             if (control->sliderPart) {
                 devices::ChargeWindow limits;
-                valid = devices::ChargeWindow::Parse(field.draft, limits);
-                const int percent = control->sliderPart == 1 ? limits.start : limits.stop;
-                position = (percent + 2) / 5;
+                position = devices::ChargeWindow::ParseReadback(field.draft, limits) ?
+                    (control->sliderPart == 1 ? limits.start : limits.stop) : -1;
             }
+            const int minimum = control->sliderPart ? 0 : field.def->min;
+            const int maximum = control->sliderPart ? 100 : field.def->max;
+            const bool valid = position >= minimum && position <= maximum;
+            const bool validityChanged = std::exchange(control->sliderHasValue, valid) != valid;
             EnableWindow(control->handle, valid && field.Editable() && !Writing());
-            if (valid && position >= 0 && position <= (control->sliderPart ? 20 : field.def->max) &&
-                SendMessageW(control->handle, TBM_GETPOS, 0, 0) != position)
-            {
-                SendMessageW(control->handle, TBM_SETPOS, FALSE, position);
-                InvalidateRect(control->handle, nullptr, FALSE);
-            }
+            // Redrawing also updates the common control's thumb rectangle and hit testing.
+            const bool moved = valid && SendMessageW(control->handle, TBM_GETPOS, 0, 0) != position;
+            if (moved) SendMessageW(control->handle, TBM_SETPOS, TRUE, position);
+            if (moved || validityChanged) InvalidateRect(control->handle, nullptr, FALSE);
         }
         if (control->editor && !demo) EnableWindow(control->handle, control->editor->Editable() && !Writing());
         if (control->editor && control->label != control->editor->draft) {

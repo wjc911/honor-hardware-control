@@ -8,7 +8,7 @@ Native Win32 settings for the characterized HONOR MRB-XXX/C233 laptop. Build on 
 
 Build the MSI with WiX 6.0.2 on PATH.
 
-    powershell.exe -NoProfile -File installer/Build-Msi.ps1 -Version 0.1.9
+    powershell.exe -NoProfile -File installer/Build-Msi.ps1 -Version 0.1.11
 
 Open the MSI from Explorer while signed in to your Windows administrator account. Setup installs to Program Files, starts the tray and hotkey host, and registers a task with Windows Task Scheduler so that account can open the settings with hardware write access. Approve Windows authorization during installation. Click the tray icon or press Fn+F10 to open or restore the same settings window without an additional prompt. Fn+F7 toggles the current Windows input endpoint and displays the verified mute state. The keyboard indicator follows the mute state through a separate on-demand task. The right trackpad edge dispatches Windows shell volume commands while its preference is enabled. The Start menu also lets you disable or re-enable the background. Close the settings window and turn off active display and fan workers before maintenance. After a successful install, the tray host removes the earlier per-user MSI for the same account when present. Uninstall from Windows Settings.
 

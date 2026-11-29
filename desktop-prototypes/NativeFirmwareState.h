@@ -13,19 +13,16 @@ struct ChargeWindow {
         if (value == L"full") { window = {0, 100}; return true; }
         if (value == L"protect") { window = {40, 70}; return true; }
         if (value == L"travel") { window = {70, 90}; return true; }
-        const auto dash = value.find(L'–');
-        if (dash == value.npos || value.back() != L'%') return false;
-        const auto parse = [](std::wstring_view number) {
-            if (number.empty() || number.size() > 3) return -1;
-            int result{};
-            for (const auto c : number) {
-                if (c < L'0' || c > L'9') return -1;
-                result = result * 10 + c - L'0';
-            }
-            return result;
-        };
-        window = {parse(value.substr(0, dash)), parse(value.substr(dash + 1, value.size() - dash - 2))};
-        return window.start >= 0 && window.start < window.stop && window.stop <= 100 && window.Key() == value;
+        return ParsePercentages(value, window) && window.Key() == value;
+    }
+
+    static bool ParseReadback(std::wstring_view value, ChargeWindow& window) {
+        if (Parse(value, window)) return true;
+        // ReadControls appends the raw mode when it disagrees with the reported thresholds.
+        const auto mode = value.find(L"%  (0x");
+        if (mode == value.npos || value.size() - mode != 9 || value.back() != L')' ||
+            value.substr(mode + 6, 2).find_first_not_of(L"0123456789ABCDEF") != value.npos) return false;
+        return ParsePercentages(value.substr(0, mode + 1), window);
     }
 
     int Mode() const {
@@ -40,6 +37,23 @@ struct ChargeWindow {
         if (Mode() == 1) return L"protect";
         if (Mode() == 2) return L"travel";
         return std::to_wstring(start) + L"–" + std::to_wstring(stop) + L"%";
+    }
+
+private:
+    static bool ParsePercentages(std::wstring_view value, ChargeWindow& window) {
+        const auto dash = value.find(L'–');
+        if (dash == value.npos || dash >= value.size() - 1 || value.back() != L'%') return false;
+        const auto parse = [](std::wstring_view number) {
+            if (number.empty() || number.size() > 3) return -1;
+            int result{};
+            for (const auto c : number) {
+                if (c < L'0' || c > L'9') return -1;
+                result = result * 10 + c - L'0';
+            }
+            return result;
+        };
+        window = {parse(value.substr(0, dash)), parse(value.substr(dash + 1, value.size() - dash - 2))};
+        return window.start >= 0 && window.start < window.stop && window.stop <= 100;
     }
 };
 
