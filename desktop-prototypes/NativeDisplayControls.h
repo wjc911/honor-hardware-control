@@ -228,10 +228,26 @@ struct InternalDisplay {
         return QueryAdvancedColor(color) && color.activeColorMode == DISPLAYCONFIG_ADVANCED_COLOR_MODE_SDR;
     }
 
-    std::wstring Hdr() const {
+    std::wstring Hdr(std::wstring* restriction = nullptr) const {
+        if (restriction) restriction->clear();
         DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2 color{};
-        if (!QueryAdvancedColor(color)) return {};
-        if (!color.highDynamicRangeSupported || color.advancedColorLimitedByPolicy) return L"unsupported";
+        if (!QueryAdvancedColor(color)) {
+            if (restriction) *restriction = L"query";
+            return {};
+        }
+        if (color.advancedColorLimitedByPolicy) {
+            if (restriction) {
+                SYSTEM_POWER_STATUS power{};
+                const bool onBattery = color.highDynamicRangeSupported &&
+                    GetSystemPowerStatus(&power) && power.ACLineStatus == 0;
+                *restriction = onBattery ? L"battery" : L"policy";
+            }
+            return L"unsupported";
+        }
+        if (!color.highDynamicRangeSupported) {
+            if (restriction) *restriction = L"display";
+            return L"unsupported";
+        }
         return color.highDynamicRangeUserEnabled ? L"on" : L"off";
     }
 
@@ -339,6 +355,7 @@ class DisplayGamma {
     struct Store {
         wchar_t panel[128]{};
         Ramp baseline{};
+        wchar_t mode[8]{};
     };
 
 public:
@@ -347,7 +364,7 @@ public:
     }
 
     std::wstring Read(const InternalDisplay& display) const {
-        if (display.Hdr() != L"off") return L"unsupported";
+        if (!display.IsSdr()) return L"unsupported";
         const auto dc = display.DeviceContext();
         if (!dc) return {};
         Ramp active{}, base{};
@@ -357,7 +374,7 @@ public:
     }
 
     bool Write(const InternalDisplay& display, std::wstring_view mode) const {
-        if (!Valid(mode) || display.Hdr() != L"off" || display.id.size() >= std::size(Store{}.panel)) return false;
+        if (!Valid(mode) || !display.IsSdr() || display.id.size() >= std::size(Store{}.panel)) return false;
         const auto dc = display.DeviceContext();
         if (!dc) return false;
         Ramp active{}, base{}, observed{};
@@ -372,8 +389,7 @@ public:
                     Store store{};
                     wcscpy_s(store.panel, display.id.c_str());
                     store.baseline = base;
-                    success = RegSetKeyValueW(HKEY_CURRENT_USER, key_, L"Baseline", REG_BINARY,
-                                              &store, sizeof(store)) == ERROR_SUCCESS;
+                    success = Save(store, mode);
                 }
             }
             if (!success) SetDeviceGammaRamp(dc, active.data());
@@ -382,17 +398,52 @@ public:
         return success;
     }
 
+    bool Recover(const InternalDisplay& display, bool& changed) const {
+        Store store{};
+        if (!display.IsSdr() || LoadStore(display, store) != ERROR_SUCCESS) return true;
+        const std::wstring_view saved(store.mode);
+        if (!saved.empty() && (!Valid(saved) || saved == L"normal")) return true;
+        const auto dc = display.DeviceContext();
+        if (!dc) return false;
+        Ramp current{};
+        const bool read = GetDeviceGammaRamp(dc, current.data()) != FALSE;
+        DeleteDC(dc);
+        if (!read) return false;
+        if (saved.empty()) {
+            const auto currentMode = Identify(current, store.baseline);
+            return !Valid(currentMode) || currentMode == L"normal" || Save(store, currentMode);
+        }
+        // Windows returned to the baseline we saved. Leave all other curves alone.
+        if (current != store.baseline) return true;
+        changed = Write(display, saved);
+        return changed;
+    }
+
 private:
     inline static constexpr wchar_t key_[] = L"Software\\HonorHardwareControl\\DisplayGammaUi";
 
-    static bool Load(const InternalDisplay& display, HDC dc, const Ramp& active, Ramp& base) {
-        Store store{};
+    static bool Save(Store& store, std::wstring_view mode) {
+        std::copy(mode.begin(), mode.end(), store.mode);
+        store.mode[mode.size()] = L'\0';
+        return RegSetKeyValueW(HKEY_CURRENT_USER, key_, L"Baseline", REG_BINARY,
+                              &store, sizeof(store)) == ERROR_SUCCESS;
+    }
+
+    static LSTATUS LoadStore(const InternalDisplay& display, Store& store) {
         DWORD size = sizeof(store);
         const auto status = RegGetValueW(HKEY_CURRENT_USER, key_, L"Baseline", RRF_RT_REG_BINARY,
                                          nullptr, &store, &size);
+        if (status == ERROR_SUCCESS &&
+            ((size != sizeof(store) && size != offsetof(Store, mode)) ||
+             store.panel[std::size(store.panel) - 1] || display.id != store.panel ||
+             store.mode[std::size(store.mode) - 1])) return ERROR_INVALID_DATA;
+        return status;
+    }
+
+    static bool Load(const InternalDisplay& display, HDC dc, const Ramp& active, Ramp& base) {
+        Store store{};
+        const auto status = LoadStore(display, store);
         if (status == ERROR_SUCCESS) {
-            if (size != sizeof(store) || store.panel[std::size(store.panel) - 1] || display.id != store.panel)
-                return false;
             base = store.baseline;
             return true;
         }
@@ -427,15 +478,21 @@ inline void ReadDisplay(Values& values) {
     values[L"grayReading"] = DesktopReadingMode().Read();
     values[L"grayReadingOwned"] = OwnsDesktopReadingMode() ? L"1" : L"0";
     InternalDisplay display;
-    if (!display.Open()) return;
+    if (!display.Open()) {
+        values[L"hdrRestriction"] = L"noDisplay";
+        return;
+    }
     values[L"displayId"] = display.id;
     values[L"refresh"] = display.Refresh();
-    values[L"hdr"] = display.Hdr();
-    if (display.IsSdr() && IsCharacterizedHonor()) {
-        if (panelLut::SupportsNativePresets(display.id)) values[L"panelDimmingCanSet"] = L"1";
+    values[L"hdr"] = display.Hdr(&values[L"hdrRestriction"]);
+    const bool sdr = display.IsSdr();
+    if (values[L"hdrRestriction"] != L"query") values[L"displaySdr"] = sdr ? L"1" : L"0";
+    const bool characterizedPanel = panelLut::SupportsNativePresets(display.id);
+    if (characterizedPanel) values[L"panelPresetsSupported"] = L"1";
+    if (sdr && IsCharacterizedHonor()) {
+        if (characterizedPanel) values[L"panelDimmingCanSet"] = L"1";
         const auto target = display.path.targetInfo.id;
         panelLut::Reader driver;
-        const bool characterizedPanel = panelLut::SupportsNativePresets(display.id);
         const bool bundled = panelLut::HasBundledCalibration(display.id);
         bool factoryDefault{};
         const auto cube = driver.Read(target, characterizedPanel ? &factoryDefault : nullptr);
@@ -451,7 +508,7 @@ inline void ReadDisplay(Values& values) {
             if (std::count(values[L"gamutChoices"].begin(), values[L"gamutChoices"].end(), L'\n') > 1)
                 values[L"gamutCanSet"] = L"1";
         }
-        if (panelLut::SupportsNativePresets(display.id)) {
+        if (characterizedPanel) {
             const auto curve = driver.ReadRgbCurve(target);
             panelLut::CurveMode mode;
             if (panelLut::IdentifyCurve(curve, mode)) {

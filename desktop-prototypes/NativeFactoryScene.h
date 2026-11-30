@@ -3,6 +3,7 @@
 #include <sstream>
 
 #include "NativeFirmwareState.h"
+#include "NativeEppPreferences.h"
 
 namespace devices {
 struct FactorySceneProfile {
@@ -24,11 +25,6 @@ inline constexpr FactorySceneProfile factorySceneProfiles[]{
     {L"dcBalanced2", 0, 109, 25, 0},
     {L"dcBalanced3", 0, 109, 24, 0},
     {L"dcPerformance", 0, 109, 3, 2},
-};
-
-inline constexpr GUID sceneEppSettings[]{
-    {0x36687f9e,0xe3a5,0x4dbf,{0xb1,0xdc,0x15,0xeb,0x38,0x1c,0x68,0x63}},
-    {0x36687f9e,0xe3a5,0x4dbf,{0xb1,0xdc,0x15,0xeb,0x38,0x1c,0x68,0x64}},
 };
 
 struct FactorySceneState {
@@ -82,7 +78,7 @@ public:
         if (PackagePowerSource() != source_ || !firmware_.ReadTurbo(turbo) || turbo.plan != plan_) return false;
         const auto read = source_ ? PowerReadACValueIndex : PowerReadDCValueIndex;
         for (size_t i = 0; i < state.epp.size(); ++i)
-            if (read(nullptr, &plan_, &processor, &sceneEppSettings[i], &state.epp[i]) != ERROR_SUCCESS ||
+            if (read(nullptr, &plan_, &processor, &eppSettings[i], &state.epp[i]) != ERROR_SUCCESS ||
                 state.epp[i] > 100) return false;
         const auto fan = firmware_.ReadSmartFan();
         for (BYTE index = 0; index < std::size(smartFanTables); ++index) {
@@ -112,7 +108,7 @@ public:
         if (PackagePowerSource() != source_ || !ActivePlan(active) || active != plan_) return false;
         const auto write = source_ ? PowerWriteACValueIndex : PowerWriteDCValueIndex;
         for (size_t i = 0; i < target.epp.size(); ++i)
-            if (write(nullptr, &plan_, &processor, &sceneEppSettings[i], target.epp[i]) != ERROR_SUCCESS) return false;
+            if (write(nullptr, &plan_, &processor, &eppSettings[i], target.epp[i]) != ERROR_SUCCESS) return false;
         if (PowerSetActiveScheme(nullptr, &plan_) != ERROR_SUCCESS) return false;
         return expected.fan == target.fan || firmware_.WriteControl(L"smartFan", smartFanTables[target.fan]);
     }

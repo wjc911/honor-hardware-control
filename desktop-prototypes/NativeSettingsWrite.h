@@ -6,7 +6,8 @@
 #include <utility>
 
 #include "NativeAudioState.h"
-#include "NativeDisplayControls.h"
+#include "NativeDisplayRecovery.h"
+#include "NativeEppPreferences.h"
 #include "NativeFanBoost.h"
 #include "NativeFactoryScene.h"
 #include "NativeFirmwareState.h"
@@ -181,7 +182,8 @@ inline bool CanEdit(std::wstring_view key, std::wstring_view current, const Valu
         if (key == L"hdr") return OnOff(current);
         if (key == L"hdrApl") return OnOff(current) && SupportsPackageLimitWrites() &&
             panelLut::SupportsNativePresets(Value(snapshot, L"displayId"));
-        if (key == L"gamut") return Value(snapshot, L"gamutCanSet") == L"1" &&
+        if (key == L"gamut") return Value(snapshot, L"panelReadingAuto") != L"on" &&
+            Value(snapshot, L"gamutCanSet") == L"1" &&
             panelLut::IsFactoryGamut(current) && Listed(Value(snapshot, L"gamutChoices"), current);
         if (key == L"panelEye") return OnOff(current) && Value(snapshot, L"panelCurveCanSet") == L"1";
         if (key == L"panelEyeStrength")
@@ -232,20 +234,6 @@ inline WriteStep SingleStep(const Change& change, const std::function<std::wstri
             return AwaitState(before);
         }};
 }
-
-class WriteLock {
-public:
-    explicit WriteLock(const wchar_t* name) : handle_(CreateMutexW(nullptr, FALSE, name)) {
-        const auto wait = handle_ ? WaitForSingleObject(handle_, 0) : WAIT_FAILED;
-        locked_ = wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED;
-    }
-    ~WriteLock() { if (locked_) ReleaseMutex(handle_); if (handle_) CloseHandle(handle_); }
-    bool Locked() const { return locked_; }
-    WriteLock(const WriteLock&) = delete;
-private:
-    HANDLE handle_{};
-    bool locked_{};
-};
 
 class PowerEdit {
     struct Index {
@@ -357,12 +345,12 @@ inline WriteResult ApplySettings(const Changes& changes, const Values& expected)
     const auto includes = [&](Backend backend) {
         return std::any_of(changes.begin(), changes.end(), [&](const auto& row) { return Writer(row.key) == backend; });
     };
-    WriteLock transaction(L"Local\\HonorHardwareSettingsApply");
+    WriteLock transaction(settingsApplyMutex);
     const bool hasTurbo = includes(Backend::turbo);
     const bool hasPackage = includes(Backend::package);
     const auto firmwareLock = includes(Backend::firmware) || hasTurbo || hasPackage || sceneChange ? std::make_unique<WriteLock>(L"Local\\HonorDeviceControls") : nullptr;
     const auto powerLock = includes(Backend::power) || includes(Backend::plan) || hasTurbo || hasPackage || sceneChange ?
-        std::make_unique<WriteLock>(L"Local\\HonorSystemPolicy") : nullptr;
+        std::make_unique<WriteLock>(systemPolicyMutex) : nullptr;
     const auto cameraLock = std::any_of(changes.begin(), changes.end(), [](const auto& row) {
         return row.key == L"camera" || row.key == L"cameraDesktop" || row.key == L"honorCamera" || row.key == L"cameraDevice";
     }) ? std::make_unique<WriteLock>(L"Local\\HonorCameraSettings") : nullptr;
@@ -393,6 +381,19 @@ inline WriteResult ApplySettings(const Changes& changes, const Values& expected)
 
     std::vector<WriteStep> steps;
     bool cameraVeto{};
+    GUID eppPlan{};
+    auto eppBefore = noEppPreferences, eppAfter = noEppPreferences;
+    if (sceneChange || std::any_of(changes.begin(), changes.end(), [](const auto& row) { return EppSlot(row.key) >= 0; })) {
+        if (FAILED(CLSIDFromString(Value(expected, L"planId").c_str(), &eppPlan))) return WriteResult::conflict;
+        eppBefore = eppAfter = ReadEppPreferences(eppPlan);
+        for (const auto& row : changes) {
+            const int slot = EppSlot(row.key);
+            if (slot < 0) continue;
+            const int value = PowerNumeric(row.key, row.after);
+            if (value < 0 || value > 100) return WriteResult::conflict;
+            eppAfter[slot] = static_cast<BYTE>(value);
+        }
+    }
     if (includes(Backend::power)) {
         auto power = std::make_shared<PowerEdit>();
         if (!power->Prepare(changes, expected)) return WriteResult::conflict;
@@ -419,6 +420,9 @@ inline WriteResult ApplySettings(const Changes& changes, const Values& expected)
             after = FactorySceneState::FromProfile(*found, before.itm);
         }
         if (after.Mode(control->Source()) != row.after) return WriteResult::conflict;
+        // Choosing a scene hands its current AC or DC settings back to that scene.
+        const size_t first = control->Source() ? 0 : 2;
+        eppAfter[first] = eppAfter[first + 1] = eppUnset;
         const auto matches = [control](const FactorySceneState& desired) {
             FactorySceneState live;
             return control->Read(live) && live == desired;
@@ -544,6 +548,7 @@ inline WriteResult ApplySettings(const Changes& changes, const Values& expected)
                          }});
     }
     bool curvePrepared{};
+    std::wstring savedPanel, savedGamut;
     for (const auto& row : changes) {
         if (Writer(row.key) == Backend::plan) {
             if (!Listed(Value(expected, L"planChoices"), row.after)) return WriteResult::conflict;
@@ -668,6 +673,12 @@ inline WriteResult ApplySettings(const Changes& changes, const Values& expected)
         } else if (row.key == L"gamut" || row.key == L"panelReading") {
             const bool reading = row.key == L"panelReading";
             const auto id = Value(expected, L"displayId");
+            if (PanelReadingScheduleActive()) return WriteResult::conflict;
+            if (panelLut::SupportsNativePresets(id)) {
+                if (!savedPanel.empty()) return WriteResult::conflict;
+                savedPanel = id;
+                savedGamut = reading && row.after == L"off" ? L"sRGB" : row.after;
+            }
             const int nextPeriod = reading ? panelLut::ReadingPeriod(row.after) : -1;
             if (row.before == row.after || (reading ? (row.after != L"off" && nextPeriod < 0) ||
                 !panelLut::SupportsNativePresets(id) : !IsCharacterizedHonor() ||
@@ -883,6 +894,14 @@ inline WriteResult ApplySettings(const Changes& changes, const Values& expected)
             }});
         }
     }
+    if (eppBefore != eppAfter) {
+        const auto before = [eppPlan, eppBefore] { return ReadEppPreferences(eppPlan) == eppBefore; };
+        const auto after = [eppPlan, eppAfter] { return ReadEppPreferences(eppPlan) == eppAfter; };
+        steps.push_back({before, [eppPlan, eppAfter] { return SaveEppPreferences(eppPlan, eppAfter); },
+            after, [eppPlan, eppBefore, before, after](bool) {
+                return before() || (after() && SaveEppPreferences(eppPlan, eppBefore) && before());
+            }});
+    }
     for (const auto& step : steps) if (!step.unchanged()) return WriteResult::conflict;
 
     size_t applied{};
@@ -901,6 +920,10 @@ inline WriteResult ApplySettings(const Changes& changes, const Values& expected)
         ++applied;
     }
     for (const auto& step : steps) if (!step.verified()) return rollback(false);
+    if (!savedPanel.empty() && !SavePanelPreference(savedPanel, savedGamut)) return rollback(false);
+    if (modeChange) {
+        if (const auto message = PanelConfigurationChangedMessage()) PostMessageW(HWND_BROADCAST, message, 0, 0);
+    }
     return WriteResult::verified;
 }
 }

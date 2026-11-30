@@ -44,6 +44,22 @@ inline bool IsCharacterizedHonor() {
         == ERROR_SUCCESS && std::wstring_view(product) == L"MRB-XXX" && std::wstring_view(sku) == L"C233";
 }
 
+class WriteLock {
+public:
+    explicit WriteLock(const wchar_t* name) : handle_(CreateMutexW(nullptr, FALSE, name)) {
+        const auto wait = handle_ ? WaitForSingleObject(handle_, 0) : WAIT_FAILED;
+        locked_ = wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED;
+    }
+    ~WriteLock() { if (locked_) ReleaseMutex(handle_); if (handle_) CloseHandle(handle_); }
+    bool Locked() const { return locked_; }
+    WriteLock(const WriteLock&) = delete;
+private:
+    HANDLE handle_{};
+    bool locked_{};
+};
+
+inline constexpr wchar_t settingsApplyMutex[] = L"Local\\HonorHardwareSettingsApply";
+
 using Values = std::map<std::wstring, std::wstring>;
 using Microsoft::WRL::ComPtr;
 

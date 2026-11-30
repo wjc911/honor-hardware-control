@@ -1,13 +1,12 @@
 #pragma once
 
-#include "NativeSettingsWrite.h"
+#include <wtsapi32.h>
+
+#include "NativeDisplayRecovery.h"
+
+#pragma comment(lib, "wtsapi32.lib")
 
 namespace devices {
-
-inline UINT PanelReadingChangedMessage() {
-    static const UINT message = RegisterWindowMessageW(L"HonorControl-PanelReadingChanged");
-    return message;
-}
 
 inline DWORD PanelReadingBoundaryDelay(const SYSTEMTIME& local) {
     constexpr DWORD hour = 3600 * 1000;
@@ -15,33 +14,51 @@ inline DWORD PanelReadingBoundaryDelay(const SYSTEMTIME& local) {
     return 6 * hour - elapsed;
 }
 
-inline bool UpdateScheduledReading(const SYSTEMTIME& local) {
+inline bool UpdateScheduledReading(const SYSTEMTIME& local, std::wstring& ownedPanel, bool allowReset) {
+    const WriteLock transaction(settingsApplyMutex);
+    if (!transaction.Locked()) return false;
     InternalDisplay display;
-    if (!IsCharacterizedHonor() || !display.Open() || !panelLut::SupportsNativePresets(display.id) || !display.IsSdr()) return true;
-    int period;
-    {
-        panelLut::Reader driver;
-        if (!driver.HasSetter()) return true;
-        const auto cube = driver.Read(display.path.targetInfo.id);
-        period = panelLut::IdentifyReading(cube);
-        if (period < 0 && !panelLut::Matches(cube, panelLut::ReadingBase())) return true;
-    }
-    const std::wstring before(period < 0 ? L"off" : panelLut::readingPeriods[period]);
-    const std::wstring after(panelLut::readingPeriods.at(local.wHour / 6));
-    const Values current{{L"displayId", display.id}, {L"panelReadingCanSet", L"1"}};
-    if (before == after) return true;
-    if (ApplySettings({{L"panelReading", before, after}}, current) != WriteResult::verified) return false;
-    const UINT message = PanelReadingChangedMessage();
-    if (message) PostMessageW(HWND_BROADCAST, message, 0, 0);
+    if (!display.Open()) return false;
+    if (!panelLut::SupportsNativePresets(display.id) || !display.IsSdr()) return true;
+    panelLut::Reader driver;
+    if (!driver.HasSetter()) return false;
+    const auto target = display.path.targetInfo.id;
+    bool isDefault{};
+    const auto cube = driver.Read(target, &isDefault);
+    if (cube.empty() && !isDefault) return false;
+    const int period = panelLut::IdentifyReading(cube);
+    const bool calibrated = period >= 0 || panelLut::Matches(cube, panelLut::ReadingBase());
+    if (calibrated) ownedPanel = display.id;
+    else if (!isDefault) ownedPanel.clear();
+    if (!calibrated && !(allowReset && isDefault && ownedPanel == display.id)) return true;
+    const int desired = local.wHour / 6;
+    if (period == desired) return true;
+    const auto next = panelLut::ReadingCube(desired);
+    if (driver.Write(target, next) != 0 || !panelLut::Matches(driver.Read(target), next)) return false;
+    NotifyPanelOutputChanged();
     return true;
 }
 
 struct ReadingScheduleState {
-    bool screenOn{true}, suspended{}, retried{};
+    DWORD displayState{PowerMonitorOn};
+    bool suspended{}, recover{};
+    unsigned retries{};
+    size_t check{std::size(colorSettleChecks)};
+    std::wstring ownedPanel;
 
-    void Queue(HWND window, UINT delay) {
-        retried = false;
-        if (screenOn && !suspended) SetTimer(window, 1, delay, nullptr);
+    void Queue(HWND window, UINT delay, bool reset = false) {
+        retries = 0;
+        if (reset) {
+            recover = true;
+            check = 0;
+        }
+        if (displayState != PowerMonitorOff && !suspended) SetTimer(window, 1, delay, nullptr);
+    }
+
+    void Wake(HWND window) {
+        displayState = PowerMonitorOn;
+        suspended = false;
+        Queue(window, 500, true);
     }
 };
 
@@ -52,42 +69,53 @@ inline LRESULT CALLBACK ReadingScheduleWindow(HWND window, UINT message, WPARAM 
     }
     auto* state = reinterpret_cast<ReadingScheduleState*>(GetWindowLongPtrW(window, GWLP_USERDATA));
     if (!state) return DefWindowProcW(window, message, wParam, lParam);
+    if (const auto changed = PanelConfigurationChangedMessage(); changed && message == changed) {
+        state->Queue(window, 350, true);
+        return 0;
+    }
     switch (message) {
     case WM_TIMECHANGE:
-    case WM_DISPLAYCHANGE:
         state->Queue(window, 250);
+        return 0;
+    case WM_DISPLAYCHANGE:
+        state->Queue(window, 350, true);
+        return 0;
+    case WM_WTSSESSION_CHANGE:
+        if (wParam == WTS_SESSION_UNLOCK || wParam == WTS_CONSOLE_CONNECT) state->Wake(window);
         return 0;
     case WM_POWERBROADCAST:
         if (wParam == PBT_APMSUSPEND) {
             state->suspended = true;
             KillTimer(window, 1);
-        } else if (wParam == PBT_APMRESUMEAUTOMATIC) {
-            state->suspended = false;
-            state->Queue(window, 500);
+        } else if (wParam == PBT_APMRESUMESUSPEND ||
+                   (wParam == PBT_APMRESUMEAUTOMATIC && state->displayState != PowerMonitorOff)) {
+            state->Wake(window);
         } else if (wParam == PBT_POWERSETTINGCHANGE && lParam) {
             const auto& notice = *reinterpret_cast<const POWERBROADCAST_SETTING*>(lParam);
             if (notice.PowerSetting == sessionDisplayNotice && notice.DataLength == sizeof(DWORD)) {
                 DWORD status{};
                 std::memcpy(&status, notice.Data, sizeof(status));
-                if (state->screenOn != (status != 0)) {
-                    state->screenOn = status != 0;
-                    if (state->screenOn) state->Queue(window, 500);
-                    else KillTimer(window, 1);
-                }
+                const auto previous = std::exchange(state->displayState, status);
+                if (status == PowerMonitorOff) KillTimer(window, 1);
+                else if (status == PowerMonitorOn && (previous != PowerMonitorOn || state->suspended)) state->Wake(window);
             }
         }
         return TRUE;
     case WM_TIMER:
         if (wParam == 1) {
             KillTimer(window, 1);
-            if (!state->screenOn || state->suspended) return 0;
+            if (state->displayState == PowerMonitorOff || state->suspended) return 0;
             SYSTEMTIME local{};
             GetLocalTime(&local);
-            const bool applied = UpdateScheduledReading(local);
-            // Retry once if another settings transaction was active at the boundary.
-            state->retried = !applied && !state->retried;
-            SetCoalescableTimer(window, 1, state->retried ? 1000 : PanelReadingBoundaryDelay(local), nullptr,
-                                state->retried ? TIMERV_DEFAULT_COALESCING : 250);
+            const bool applied = UpdateScheduledReading(local, state->ownedPanel, state->recover);
+            if (!applied && state->retries++ < 2) {
+                SetCoalescableTimer(window, 1, 1000, nullptr, 100);
+            } else if (state->check < std::size(colorSettleChecks)) {
+                SetCoalescableTimer(window, 1, colorSettleChecks[state->check++], nullptr, 100);
+            } else {
+                state->recover = false;
+                SetCoalescableTimer(window, 1, PanelReadingBoundaryDelay(local), nullptr, 250);
+            }
             return 0;
         }
         break;
@@ -116,7 +144,9 @@ inline int HoldPanelReadingSchedule() {
                                        0, 0, 0, 0, nullptr, nullptr, module, &state);
     if (!window) return 4;
     const auto screen = RegisterPowerSettingNotification(window, &sessionDisplayNotice, DEVICE_NOTIFY_WINDOW_HANDLE);
+    const bool session = WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION) != FALSE;
     if (!SetTimer(window, 1, 250, nullptr) || !SetEvent(ready.get())) {
+        if (session) WTSUnRegisterSessionNotification(window);
         if (screen) UnregisterPowerSettingNotification(screen);
         DestroyWindow(window);
         return 4;
@@ -129,6 +159,7 @@ inline int HoldPanelReadingSchedule() {
             DispatchMessageW(&message);
         }
     }
+    if (session) WTSUnRegisterSessionNotification(window);
     if (screen) UnregisterPowerSettingNotification(screen);
     DestroyWindow(window);
     ResetEvent(ready.get());

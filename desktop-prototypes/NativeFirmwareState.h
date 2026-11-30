@@ -406,8 +406,10 @@ inline void ReadHonorFirmware(Values& values) {
             values[L"firmwarePl1"] = PackageLimits::Watts(limits.sustained);
             values[L"firmwarePl2"] = PackageLimits::Watts(limits.burst);
             const int source = PackagePowerSource();
-            if (SupportsPackageLimitWrites() && limits.WithinFactoryRange(source))
-                values[L"packagePowerSource"] = std::to_wstring(source);
+            if (!SupportsPackageLimitWrites()) values[L"packageLimitRestriction"] = L"model";
+            else if (source < 0) values[L"packageLimitRestriction"] = L"source";
+            else if (!limits.WithinFactoryRange(source)) values[L"packageLimitRestriction"] = L"range";
+            else values[L"packagePowerSource"] = std::to_wstring(source);
         }
         TurboPolicy turbo;
         if (reader.ReadTurbo(turbo)) {

@@ -11,6 +11,8 @@ jobs:
     timeout-minutes: 20
     env:
       DOTNET_ROLL_FORWARD: Major
+      HONOR_BASELINE_MSI_VERSION: '0.1.15'
+      HONOR_MSI_VERSION: '0.1.16'
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Install pinned WiX toolset
@@ -23,16 +25,16 @@ jobs:
       - name: Build without vendor libraries
         shell: powershell
         run: |
-          ./installer/Build-Msi.ps1 -Version 0.1.11
-          ./installer/Build-Msi.ps1 -Version 0.1.12
-          ./installer/Build-Msi.ps1 -Version 0.1.12 -TestFailure
+          ./installer/Build-Msi.ps1 -Version $env:HONOR_BASELINE_MSI_VERSION
+          ./installer/Build-Msi.ps1 -Version $env:HONOR_MSI_VERSION
+          ./installer/Build-Msi.ps1 -Version $env:HONOR_MSI_VERSION -TestFailure
       - name: Test machine installation, background, and settings activation
         shell: powershell
         run: |
           $packages = @{
-            First = './installer/out/0.1.11/HonorHardwareControl-0.1.11.msi'
-            Second = './installer/out/0.1.12/HonorHardwareControl-0.1.12.msi'
-            BrokenUpgrade = './installer/out/0.1.12-failure/HonorHardwareControl-0.1.12-failure.msi'
+            First = "./installer/out/$env:HONOR_BASELINE_MSI_VERSION/HonorHardwareControl-$env:HONOR_BASELINE_MSI_VERSION.msi"
+            Second = "./installer/out/$env:HONOR_MSI_VERSION/HonorHardwareControl-$env:HONOR_MSI_VERSION.msi"
+            BrokenUpgrade = "./installer/out/$env:HONOR_MSI_VERSION-failure/HonorHardwareControl-$env:HONOR_MSI_VERSION-failure.msi"
           }
           ./installer/Test-Lifecycle.ps1 @packages
       - name: Save Windows Installer logs
@@ -46,5 +48,5 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: HonorHardwareControl-windows-x64
-          path: installer/out/0.1.11/HonorHardwareControl-0.1.11.msi
+          path: installer/out/${{ env.HONOR_MSI_VERSION }}/HonorHardwareControl-${{ env.HONOR_MSI_VERSION }}.msi
           if-no-files-found: error

@@ -8,6 +8,8 @@
 
 #include "AppResource.h"
 #include "BackgroundInput.h"
+#include "BackgroundRecovery.h"
+#include "BackgroundPower.h"
 
 #pragma comment(lib, "shell32.lib")
 
@@ -19,6 +21,8 @@ constexpr UINT trayId = 1;
 UINT taskbarCreated{};
 MicrophoneHotkey* microphone{};
 VolumeEdge* edge{};
+BackgroundRecovery* recovery{};
+EppRecovery* eppRecovery{};
 
 std::wstring SettingsPath() {
     const auto path = ModulePath();
@@ -100,9 +104,37 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM value, LPARAM data)
     if (message == micEndpointMessage && microphone) { microphone->Rebind(); return 0; }
     if (message == micStateMessage && microphone) { microphone->SyncLed(); return 0; }
     if (message == volumePreferenceMessage && edge) { edge->Refresh(); return 0; }
-    const bool resumed = message == WM_POWERBROADCAST && value == PBT_APMRESUMEAUTOMATIC;
-    if (resumed && microphone) microphone->Rebind();
-    if (edge && (resumed || (message == WM_DEVICECHANGE && value == DBT_DEVNODES_CHANGED))) edge->Refresh(true);
+    if (eppRecovery) {
+        if (message == WM_TIMER && value == EppRecovery::timer) {
+            eppRecovery->Dispatch();
+            return 0;
+        }
+        if (message == WM_POWERBROADCAST) eppRecovery->PowerEvent(value, data);
+    }
+    if (recovery) {
+        if (message == WM_TIMER && value == BackgroundRecovery::timer) {
+            recovery->Dispatch();
+            return 0;
+        }
+        if (message == WM_TIMER && value == BackgroundRecovery::colorCheckTimer) {
+            recovery->RecheckColors();
+            return 0;
+        }
+        if (message == WM_WTSSESSION_CHANGE && (value == WTS_SESSION_UNLOCK || value == WTS_CONSOLE_CONNECT))
+            recovery->Wake();
+        if (message == recoveryComplete) {
+            if (recovery->Complete(static_cast<UINT>(value), data != 0) && edge) edge->Refresh(true);
+            return 0;
+        }
+        const auto configuration = devices::PanelConfigurationChangedMessage();
+        if (message == WM_DISPLAYCHANGE || (configuration && message == configuration))
+            recovery->DisplayChanged();
+        if (message == WM_DEVICECHANGE && value == DBT_DEVNODES_CHANGED) recovery->Queue(BackgroundRecovery::touchpad);
+        if (message == WM_POWERBROADCAST) {
+            if (value == PBT_APMRESUMEAUTOMATIC && microphone) microphone->Rebind();
+            if (recovery->PowerEvent(value, data)) return TRUE;
+        }
+    }
     if (message == WM_CLOSE || (message == WM_ENDSESSION && value)) {
         PostQuitMessage(0);
         return 0;
@@ -219,6 +251,12 @@ int Hold(HINSTANCE instance) {
         micInput.Start(window);
         edgeInput.Start(window);
     }
+    BackgroundRecovery reapply;
+    recovery = &reapply;
+    reapply.Start(window, edge != nullptr);
+    EppRecovery restoreEpp;
+    eppRecovery = &restoreEpp;
+    restoreEpp.Start(window);
     UpdateTray(window, NIM_ADD);
     const bool announced = SetEvent(ready.value) != FALSE;
     bool running = announced;
@@ -260,6 +298,10 @@ int Hold(HINSTANCE instance) {
         }
         if (listener.joinable()) listener.detach();
     }
+    eppRecovery = nullptr;
+    restoreEpp.Stop();
+    recovery = nullptr;
+    reapply.Stop();
     microphone = nullptr;
     edge = nullptr;
     UpdateTray(window, NIM_DELETE);

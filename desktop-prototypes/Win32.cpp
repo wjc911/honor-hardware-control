@@ -195,6 +195,7 @@ struct Setting {
         if (value.empty()) return L"—";
         if (value == L"conflict") return tr(def->key == L"headphonePath"sv ?
             L"耳机音效状态冲突" : L"两路 APO 不一致");
+        if (def->key == L"hdr"sv && value == L"unsupported") return tr(L"#hdrUnavailable");
         if (value == L"unsupported") return tr(L"该端点不支持");
         if (value == L"requiresElevation") return tr(L"需要管理员权限");
         if (value == L"notPresent") return tr(L"设备未枚举");
@@ -221,44 +222,117 @@ struct Setting {
         return devices::CanEdit(def->key, current, writeSnapshot, elevated);
     }
 
+    const wchar_t* DisabledReason() const {
+        if (demo || Editable()) return nullptr;
+        const std::wstring_view key(def->key);
+        const auto backend = devices::Writer(key);
+        if (current == L"requiresElevation") return tr(L"固件拒绝当前权限的查询");
+        if (current == L"notPresent") return tr(L"设备未枚举");
+        if (current == L"unsupported" && backend == devices::Backend::realtekEffects) return tr(L"该端点不支持");
+        if (current == L"notAttached") return tr(L"当前设备未挂载 DTS");
+        if (!elevated && devices::NeedsAdministrator(key, writeSnapshot) &&
+            devices::CanEdit(key, current, writeSnapshot, true)) return tr(L"已回读 · 修改需要管理员权限");
+
+        const auto read = [](const wchar_t* name) { return devices::Value(writeSnapshot, name); };
+        if (key == L"hdr") {
+            const auto restriction = read(L"hdrRestriction");
+            if (restriction == L"battery") return tr(L"#hdrBattery");
+            if (restriction == L"policy") return tr(L"#hdrPolicy");
+            if (restriction == L"display") return tr(L"#hdrDisplayUnsupported");
+            if (restriction == L"noDisplay") return tr(L"#hdrNoDisplay");
+            return tr(L"#hdrQuery");
+        }
+        if (backend == devices::Backend::screen) {
+            if (read(L"displayId").empty()) return tr(L"#hdrNoDisplay");
+            const bool scheduled = read(L"panelReadingAuto") == L"on";
+            const bool panelEffect = key == L"gamut" || key == L"panelReading" || key == L"panelReadingAuto" ||
+                key == L"panelDimming" || devices::panelLut::IsCurveSetting(key);
+            if (panelEffect || key == L"appearance") {
+                if (read(L"displaySdr") == L"0") return tr(L"#displaySdrRequired");
+                if (read(L"displaySdr").empty()) return tr(L"#displayModeUnavailable");
+            }
+            if (key == L"gamut") {
+                if (scheduled) return tr(L"#stopReadingSchedule");
+                if (current == L"readingGamut") return tr(L"#closePanelReading");
+                return tr(current.empty() ? L"面板模式暂无法回读" : L"#noVerifiedDisplayWrite");
+            }
+            if (key == L"refresh") {
+                if (current == L"dynamicRefresh") return tr(L"#fixedRefreshRequired");
+                if (!current.empty() && choices.size() <= 2) return tr(L"#noAlternateRefresh");
+            }
+            if (key == L"icc") {
+                if (!current.empty() && read(L"iccVerified") != L"1") return tr(L"#iccReadOnly");
+                if (choices.size() <= 2) return tr(L"内屏没有可切换的色彩配置文件");
+            }
+            if (key == L"hdrApl" || (panelEffect && read(L"panelPresetsSupported") != L"1"))
+                return tr(L"#noVerifiedDisplayWrite");
+            if (key == L"panelReading" && scheduled) return tr(L"#stopReadingSchedule");
+            if (key == L"panelReading" || key == L"panelReadingAuto") return tr(L"需要已验证的 sRGB 标定");
+            if (key == L"panelEyeStrength" && read(L"panelEye") == L"off") return tr(L"开启面板护眼后可调整");
+            if (devices::panelLut::IsCurveSetting(key) || (key == L"appearance" && current == L"unknown"))
+                return tr(current.empty() || current == L"unknown" ? L"当前面板曲线未识别" : L"#noVerifiedDisplayWrite");
+        }
+        if (backend == devices::Backend::touchpadPreference) return tr(L"手势输入接口暂不可用");
+        if (key == L"screenTouchGate" && devices::OnOff(current) && Scope().empty()) return tr(L"#touchDeviceRequired");
+        if (devices::IsHeadphoneControl(key)) {
+            if (current == L"headsetNotAttached" || (!read(L"audioOutputId").empty() && read(L"analogHeadset") != L"1"))
+                return tr(L"#analogHeadsetRequired");
+            if (read(L"headphoneCanSet") == L"1") {
+                if (key == L"headphoneApo" && current.empty()) return tr(L"选择空间音频后可调整");
+                if (key == L"headphoneDtsMode" && (current.empty() || current == L"off")) return tr(L"选择 DTS 后可调整");
+            }
+        }
+        if (key == L"speakerApo" && !current.empty() && read(L"speakerApoCanSet") != L"1")
+            return tr(L"APO 驱动预设 · 只读");
+        if (backend == devices::Backend::realtekEffects && !current.empty() && Scope().empty())
+            return tr(L"#audioReadOnly");
+        if (backend == devices::Backend::graphics) {
+            if (read(L"gpuCanControl") == L"0") return tr(L"#gpuDriverReadOnly");
+            return tr(L"#gpuRangeUnavailable");
+        }
+        if (backend == devices::Backend::package) {
+            const auto reason = read(L"packageLimitRestriction");
+            if (reason == L"range") return tr(L"#packageLimitRange");
+            if (reason == L"source") return tr(L"#powerSourceUnavailable");
+            if (reason == L"model") return tr(L"#packageWriteUnavailable");
+        }
+        if (key == L"turboState" && !current.empty()) {
+            const auto plans = read(L"planChoices");
+            if (!devices::Listed(plans, devices::PlanId(devices::highPerformancePlan)))
+                return tr(L"缺少高性能电源计划，当前无法开启。");
+            if (!devices::Listed(plans, devices::PlanId(devices::balancedPowerPlan)))
+                return tr(L"#turboBalancedRequired");
+            if (!devices::OnOff(current)) return tr(L"#turboUnknownProfile");
+        }
+        if (backend == devices::Backend::power && current.empty() && !Scope().empty())
+            return tr(L"#powerValueUnavailable");
+        if (key == L"plan" && choices.size() <= 2) return tr(L"Windows 没有其他可用电源计划");
+        if (key == L"grayReading" && current == L"on") return tr(L"#grayOtherApp");
+        return nullptr;
+    }
+
     std::wstring Source() const {
         if (demo) return tr(L"示例值 ") + Display(current);
+        if (const auto* reason = DisabledReason()) return reason;
         const std::wstring_view key(def->key);
         if (key == L"panelReadingAuto" || key == L"panelDimming" || key == L"hdrApl") return tr(L"此登录会话的自动切换状态");
         if (key == L"gamut") {
             if (current == L"readingGamut") return tr(L"显卡色彩管线回读");
             return tr(current.empty() ? L"面板模式暂无法回读" : L"实测 LUT 与出厂标定一致");
         }
-        if (devices::panelLut::IsCurveSetting(key) || key == L"panelReading") {
-            if (key == L"panelEyeStrength" && current.empty() &&
-                devices::Value(writeSnapshot, L"panelEye") == L"off") return tr(L"开启面板护眼后可调整");
-            if (current.empty()) return tr(L"当前面板曲线未识别");
-            if (key == L"panelReading" && !Editable() &&
-                devices::Value(writeSnapshot, L"panelReadingAuto") != L"on") return tr(L"需要已验证的 sRGB 标定");
+        if (devices::panelLut::IsCurveSetting(key) || key == L"panelReading")
             return tr(L"显卡色彩管线回读");
-        }
         if (key == L"speakerPath" || key == L"micPreference" || key.substr(0, 5) == L"saved")
             return current.empty() ? tr(L"未读到荣耀保存的选择") : tr(L"荣耀保存的选择 · 生效状态未知");
-        if (current.empty() && devices::Value(writeSnapshot, L"headphoneCanSet") == L"1") {
-            if (key == L"headphoneApo") return tr(L"选择空间音频后可调整");
-            if (key == L"headphoneDtsMode") return tr(L"选择 DTS 后可调整");
-        }
         if (key == L"edges") return EdgeReportStatus();
         if (devices::FindTouchpadPreference(key))
             return tr(current.empty() ? L"未保存" : L"本工具保存的选择 · 设备状态未知");
-        if (key == L"turboState" && !current.empty() && current != L"requiresElevation" &&
-            !devices::Listed(devices::Value(writeSnapshot, L"planChoices"), devices::PlanId(devices::highPerformancePlan)))
-            return tr(L"缺少高性能电源计划，当前无法开启。");
         if (current.empty()) return tr(L"未接入或暂不可读");
-        if (current == L"requiresElevation") return tr(L"固件拒绝当前权限的查询");
         if (current != draft) return tr(L"当前回读 ") + Display(current);
         if (key == L"honorCamera") return tr(L"荣耀驱动保存的配置");
         if (key == L"camera" || key == L"cameraDesktop") return tr(L"Windows 当前用户权限配置");
         if (Editable()) return tr(L"已回读 · 可修改");
         const auto backend = devices::Writer(key);
-        if (devices::NeedsAdministrator(key, writeSnapshot) && !elevated) return tr(L"已回读 · 修改需要管理员权限");
-        if (key == L"icc" && choices.size() <= 2) return tr(L"内屏没有可切换的色彩配置文件");
-        if (key == L"plan" && choices.size() <= 2) return tr(L"Windows 没有其他可用电源计划");
         return backend == devices::Backend::none ? tr(L"已回读 · 只读") : tr(L"当前值不支持安全修改");
     }
 
@@ -980,12 +1054,21 @@ LRESULT CALLBACK PanelProcedure(HWND handle, UINT message, WPARAM wParam, LPARAM
 }
 
 void HelpFor(const model::Field& def) {
+    const auto show = [&def](std::wstring title, std::wstring detail, std::wstring source) {
+        if (const auto* reason = Field(def.key).DisabledReason()) detail = std::wstring(reason) + L"\n\n" + detail;
+        OpenHelp(std::move(title), std::move(detail), std::move(source));
+    };
+    if (def.key == L"hdr"sv) {
+        std::wstring detail = ChineseUi() ? def.help : tr(L"#hdr");
+        show(tr(def.label), std::move(detail), L"https://support.microsoft.com/en-us/windows/hardware/display-graphics/hdr-settings-in-windows");
+        return;
+    }
     if (def.key == L"honorCamera"sv) {
-        OpenHelp(tr(def.label), tr(L"#cameraVendor"), def.source);
+        show(tr(def.label), tr(L"#cameraVendor"), def.source);
         return;
     }
     if (def.key == L"panelReadingAuto"sv || def.key == L"panelDimming"sv) {
-        OpenHelp(tr(def.label), tr(def.key == L"panelReadingAuto"sv ? L"#panelReadingAuto" : L"#panelDimming"), def.source);
+        show(tr(def.label), tr(def.key == L"panelReadingAuto"sv ? L"#panelReadingAuto" : L"#panelDimming"), def.source);
         return;
     }
     if (devices::panelLut::IsCurveSetting(def.key) || def.key == L"panelReading"sv) {
@@ -993,45 +1076,45 @@ void HelpFor(const model::Field& def) {
             def.key == L"panelEyeStrength"sv ? L"#panelEyeStrength" :
             def.key == L"panelTemperature"sv ? L"#panelTemperature" :
             devices::panelLut::TintIndex(def.key) >= 0 ? L"#panelTint" : L"#panelReading";
-        OpenHelp(tr(def.label), tr(help), def.source);
+        show(tr(def.label), tr(help), def.source);
         return;
     }
     if (def.key == L"grayReading"sv) {
-        OpenHelp(tr(def.label), tr(L"#grayReading"), def.source);
+        show(tr(def.label), tr(L"#grayReading"), def.source);
         return;
     }
     if (def.key == L"gamut"sv || def.key == L"icc"sv) {
-        OpenHelp(tr(def.label), tr(def.key == L"gamut"sv ? L"#gamut" : L"#icc"), def.source);
+        show(tr(def.label), tr(def.key == L"gamut"sv ? L"#gamut" : L"#icc"), def.source);
         return;
     }
     const std::wstring_view settingKey(def.key);
     if (settingKey == L"turboState") { HelpFor(L"turbo"sv); return; }
     if (devices::FindTouchpadPreference(settingKey)) {
-        OpenHelp(tr(def.label), tr(L"#touchpadPreference"), def.source);
+        show(tr(def.label), tr(L"#touchpadPreference"), def.source);
         return;
     }
     if (settingKey == L"factoryScene") {
-        OpenHelp(tr(def.label), tr(L"#factoryScene"), def.source);
+        show(tr(def.label), tr(L"#factoryScene"), def.source);
         return;
     }
     if (settingKey == L"hdrApl") {
-        OpenHelp(tr(def.label), tr(L"#hdrApl"), def.source);
+        show(tr(def.label), tr(L"#hdrApl"), def.source);
         return;
     }
     if (settingKey == L"fanBoost" || settingKey == L"smartFan") {
-        OpenHelp(tr(def.label), tr(settingKey == L"fanBoost" ? L"#fanBoost" : L"#smartFan"), def.source);
+        show(tr(def.label), tr(settingKey == L"fanBoost" ? L"#fanBoost" : L"#smartFan"), def.source);
         return;
     }
     if (settingKey == L"fnPriority" || settingKey == L"keyboardTimeout") {
-        OpenHelp(tr(def.label), tr(settingKey == L"fnPriority" ? L"#fnPriority" : L"#keyboardTimeout"), def.source);
+        show(tr(def.label), tr(settingKey == L"fnPriority" ? L"#fnPriority" : L"#keyboardTimeout"), def.source);
         return;
     }
     if (settingKey == L"screenTouchGate") {
-        OpenHelp(tr(def.label), tr(L"#screenTouchGate"), def.source);
+        show(tr(def.label), tr(L"#screenTouchGate"), def.source);
         return;
     }
     if (settingKey == L"touchpad") {
-        OpenHelp(tr(def.label), tr(L"#touchpadMaster"), def.source);
+        show(tr(def.label), tr(L"#touchpadMaster"), def.source);
         return;
     }
     if (settingKey == L"firmwarePl1" || settingKey == L"firmwarePl2" || settingKey == L"cameraDesktop" || settingKey == L"honorCamera" ||
@@ -1040,7 +1123,7 @@ void HelpFor(const model::Field& def) {
                               settingKey == L"firmwarePl2" ? L"#firmwarePl2" :
                               settingKey == L"cameraDesktop" ? L"#cameraDesktop" :
                               settingKey == L"honorCamera" ? L"#honorCamera" : L"#displaySaved";
-        OpenHelp(tr(def.label), tr(help), def.source);
+        show(tr(def.label), tr(help), def.source);
         return;
     }
     if (settingKey != L"mute" && settingKey != L"dts" && settingKey != L"dtsMode" && IsAudioSnapshotField(def)) {
@@ -1053,14 +1136,14 @@ void HelpFor(const model::Field& def) {
             const auto& name = Field(key).current;
             if (!name.empty()) detail = name + L"\n\n" + detail;
         }
-        OpenHelp(tr(def.label), std::move(detail), def.source);
+        show(tr(def.label), std::move(detail), def.source);
         return;
     }
     if (ChineseUi()) {
         std::wstring copy = def.help;
         if (!demo && def.key == L"charge"sv)
             copy += std::wstring(L"\n\n") + tr(L"#chargeSliders") + L" " + tr(L"松开滑杆后自动应用。");
-        OpenHelp(Field(def.key).Qualified(), std::move(copy), def.source);
+        show(Field(def.key).Qualified(), std::move(copy), def.source);
         return;
     }
     std::wstring key(def.key);
@@ -1073,7 +1156,7 @@ void HelpFor(const model::Field& def) {
     if (!demo && key == L"charge")
         copy += std::wstring(L"\n\n") + tr(L"#chargeSliders") + L" " + tr(L"松开滑杆后自动应用。");
     if (efficiencyClass) copy += std::wstring(L"\n\n") + tr(L"#class");
-    OpenHelp(Field(def.key).Qualified(), std::move(copy), def.source);
+    show(Field(def.key).Qualified(), std::move(copy), def.source);
 }
 
 void OpenProfileHelp(const model::Profile& profile) {
@@ -1092,7 +1175,11 @@ void OpenProfileHelp(const model::Profile& profile) {
 
 void HelpFor(std::wstring_view id) {
     for (const auto& entry : model::extraHelp) if (id == entry.key) {
-        OpenHelp(tr(entry.label), ChineseUi() ? entry.text : tr((std::wstring(L"#") + entry.key).c_str()), entry.source);
+        std::wstring detail = ChineseUi() ? entry.text : tr((std::wstring(L"#") + entry.key).c_str());
+        if (id == L"turbo" && !demo) {
+            if (const auto* reason = Field(L"turboState").DisabledReason()) detail = std::wstring(reason) + L"\n\n" + detail;
+        }
+        OpenHelp(tr(entry.label), std::move(detail), entry.source);
         return;
     }
 }
@@ -1699,7 +1786,7 @@ void ReadDevices(ReadReason reason, devices::Changes changes, devices::Values ex
                     return change.key == L"touchpad" && change.after == L"on";
                 });
             if (deviceRead.replayTouchpad || enabledTouchpad) {
-                devices::WriteLock lock(L"Local\\HonorHardwareSettingsApply");
+                devices::WriteLock lock(devices::settingsApplyMutex);
                 deviceRead.replayFailed = !lock.Locked() || !devices::ReapplyTouchpadPreferences(deviceRead.values);
             }
         }
@@ -1734,13 +1821,13 @@ void DeviceReadComplete() {
     }
     if (deviceRead.power) for (const auto* key : {L"planId", L"planChoices", L"planLabels", L"factorySceneRaw", L"factorySceneSource"})
         writeSnapshot[key] = devices::Value(deviceRead.values, key);
-    if (deviceRead.system) for (const auto* key : {L"gpuCanControl", L"gpuMin", L"gpuMax", L"cameraDeviceId", L"screenTouchId", L"touchpadPreferenceDevice", L"firmwarePl1", L"firmwarePl2", L"packagePowerSource"})
+    if (deviceRead.system) for (const auto* key : {L"gpuCanControl", L"gpuMin", L"gpuMax", L"cameraDeviceId", L"screenTouchId", L"touchpadPreferenceDevice", L"firmwarePl1", L"firmwarePl2", L"packagePowerSource", L"packageLimitRestriction"})
         writeSnapshot[key] = devices::Value(deviceRead.values, key);
     if (deviceRead.display) for (const auto* key : {
-            L"displayId", L"refreshChoices", L"iccChoices", L"iccScope", L"iccAdmin", L"iccVerified",
+            L"displayId", L"displaySdr", L"hdrRestriction", L"panelPresetsSupported", L"refreshChoices", L"iccChoices", L"iccScope", L"iccAdmin", L"iccVerified",
             L"grayReadingOwned", L"gamutCanSet", L"gamutChoices", L"panelEye", L"panelCurveCanSet", L"panelTintCanSet", L"panelTintExact", L"panelReadingAuto", L"panelReadingCanSet", L"panelDimmingCanSet"})
         writeSnapshot[key] = devices::Value(deviceRead.values, key);
-    if (deviceRead.audio) for (const auto* key : {L"audioOutputId", L"speakerApoCanSet", L"dtsCanControl", L"micSceneId",
+    if (deviceRead.audio) for (const auto* key : {L"audioOutputId", L"analogHeadset", L"speakerApoCanSet", L"dtsCanControl", L"micSceneId",
             L"callNoiseId", L"headphoneCanSet", L"headphoneHistenRaw", L"headphoneOperatingMode"})
         writeSnapshot[key] = devices::Value(deviceRead.values, key);
     for (auto& field : settings) {
@@ -1915,7 +2002,11 @@ void UpdateBrightness(unsigned percent) {
 void DevicePowerEvent(WPARAM event, LPARAM parameter) {
     if (demo) return;
     if (event == PBT_APMRESUMEAUTOMATIC) {
+#ifdef HONOR_INSTALLED_EDITION
+        replayTouchpad = !background::Ready();
+#else
         replayTouchpad = true;
+#endif
         ReadDevices();
         return;
     }
@@ -1931,8 +2022,10 @@ void DevicePowerEvent(WPARAM event, LPARAM parameter) {
         std::memcpy(&state, notice.Data, sizeof(state));
         if (state == 1) SetTimer(window, DisplayWakeTimer, 350, nullptr);
         else KillTimer(window, DisplayWakeTimer);
-    } else if (notice.PowerSetting == devices::planNotice || notice.PowerSetting == devices::sourceNotice)
+    } else if (notice.PowerSetting == devices::planNotice || notice.PowerSetting == devices::sourceNotice) {
         ReadDevices();
+        if (notice.PowerSetting == devices::sourceNotice) SetTimer(window, DisplayWakeTimer, 500, nullptr);
+    }
 }
 
 const wchar_t* BadgeLabel() { return demo ? tr(L"界面演示") : tr(L"实机状态"); }
@@ -2647,8 +2740,12 @@ LRESULT CALLBACK Procedure(HWND handle, UINT message, WPARAM wParam, LPARAM lPar
             RefreshLanguage();
             return 0;
         }
-        if (message == devices::PanelReadingChangedMessage()) {
+        if (message == devices::PanelOutputChangedMessage()) {
             ReadDevices(ReadReason::display);
+            return 0;
+        }
+        if (const auto restored = devices::EppRestoredMessage(); restored && message == restored) {
+            ReadDevices(ReadReason::power);
             return 0;
         }
     }
@@ -2992,7 +3089,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             true, ReadReason::display);
         watch(5, HKEY_LOCAL_MACHINE, L"SOFTWARE\\HONOR\\PCManager\\LCDEnhancement", false, ReadReason::display);
         watch(6, HKEY_CURRENT_USER, L"SOFTWARE\\HONOR\\PCManager\\SmartAudio", false, ReadReason::audio);
+#ifdef HONOR_INSTALLED_EDITION
+        replayTouchpad = !background::Ready();
+#else
         replayTouchpad = true;
+#endif
         ReadDevices();
     }
     MSG message{};
